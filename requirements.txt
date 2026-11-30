@@ -1,0 +1,8 @@
+fastapi>=0.110
+uvicorn>=0.27
+pillow>=10.0
+cryptography>=42
+
+# 测试依赖
+pytest>=7.0
+httpx>=0.24

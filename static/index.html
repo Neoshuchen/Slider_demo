@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>滑块验证码 Demo</title>
+  <link rel="stylesheet" href="/static/style.css?v=4">
+</head>
+<body>
+<div class="page">
+  <header class="site-head">
+    <span class="site-logo" aria-hidden="true">S</span>
+    <span class="site-name">SLIDER CAPTCHA</span>
+    <span class="site-tag">本地行为验证演示</span>
+  </header>
+
+  <main class="card">
+    <h1 class="card-title">滑块验证码</h1>
+    <p class="card-sub">握手协商密钥后，题目、轨迹与结果全部以加密信封传输；缺口位置只保存在服务端。</p>
+
+    <div class="login-form">
+      <label class="field">
+        <span class="field-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="8.5" r="3.6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M4.8 20c.8-3.6 3.7-5.6 7.2-5.6s6.4 2 7.2 5.6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+        </span>
+        <input type="text" value="demo@example.com" readonly aria-label="账号">
+      </label>
+      <label class="field">
+        <span class="field-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><rect x="4.5" y="10" width="15" height="9.5" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 10V7.8a4 4 0 0 1 8 0V10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+        </span>
+        <input type="password" value="slider-demo" readonly aria-label="密码">
+      </label>
+    </div>
+
+    <div class="captcha">
+      <button class="trigger" id="trigger" type="button">
+        <span class="trigger-bar" aria-hidden="true"></span>
+        <span class="trigger-text" id="triggerText">点击按钮开始验证</span>
+        <span class="trigger-icons" aria-hidden="true">
+          <svg class="i-shield" viewBox="0 0 24 24"><path d="M12 3.2l7 2.9v6c0 4.4-3 7.5-7 8.9-4-1.4-7-4.5-7-8.9v-6l7-2.9z" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8.8 12.1l2.3 2.3 4.3-4.4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <svg class="i-spinner" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.5" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="34 13" stroke-linecap="round"/></svg>
+          <svg class="i-check" viewBox="0 0 24 24"><path d="M5 12.7l4.3 4.3L19 7.3" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </span>
+      </button>
+
+      <section class="panel" id="panel" hidden aria-label="滑块验证">
+        <div class="panel-status" id="statusBar"></div>
+        <div class="panel-head"><span id="headText">请拖动滑块完成拼图</span></div>
+
+        <div class="stage" id="stage">
+          <img class="stage-bg" id="bgImg" alt="验证背景图" draggable="false">
+          <img class="stage-piece" id="pieceImg" alt="拼图滑块" draggable="false">
+          <div class="result-tip" id="resultTip" hidden></div>
+        </div>
+
+        <div class="slider">
+          <div class="track"><div class="track-fill" id="trackFill"></div></div>
+          <div class="handle" id="handle" role="slider" aria-label="拖动滑块完成拼图"
+               aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <svg class="handle-arrow" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M5 12h13M13 7.2l4.8 4.8-4.8 4.8" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <svg class="handle-check" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M5 12.6l4.3 4.3L19 7.2" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </div>
+        </div>
+
+        <div class="panel-foot">
+          <button class="foot-btn" id="closeBtn" type="button" title="关闭验证">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          </button>
+          <button class="foot-btn" id="refreshBtn" type="button" title="刷新验证">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M19.6 4.6v4.2h-4.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <span class="foot-brand" aria-hidden="true">SLIDER CAPTCHA</span>
+        </div>
+      </section>
+    </div>
+
+    <button class="submit" id="loginBtn" type="button" disabled>登录</button>
+    <p class="login-note" id="loginNote" hidden></p>
+  </main>
+
+  <section class="debug">
+    <h2 class="debug-title">服务端返回的校验详情 <em>（演示环境开启，生产环境应关闭）</em></h2>
+    <pre class="debug-body" id="debugBody">尚未发起验证</pre>
+  </section>
+</div>
+<script src="/static/transport.js?v=4"></script>
+<script src="/static/captcha.js?v=4"></script>
+</body>
+</html>
