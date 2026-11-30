@@ -29,7 +29,7 @@ conda run -n slider_demo python -m uvicorn app:app --host 127.0.0.1 --port 8010
 conda run -n slider_demo python -m pytest -q
 ```
 
-当前 **78 项全部通过**。
+当前 **80 项全部通过**。
 
 ## 协议流程
 
@@ -51,9 +51,10 @@ conda run -n slider_demo python -m pytest -q
 ### 信封格式（协议 v2）
 
 ```json
-{"v": 2, "sid": "s_xxx", "seq": 3, "ts": 1780000000, "iv": "…", "ct": "…"}
+{"v": 2, "op": "verify", "sid": "s_xxx", "seq": 3, "ts": 1780000000, "iv": "…", "ct": "…"}
 ```
 
+- `op` 标明用途（`init`、`verify`、`login`），请求和响应均与目标接口核对。服务端仍接受省略此字段的旧 v2 请求。
 - **密钥按接口区分**：`HKDF(shared, salt=sid, info="sd2/{用途}/{方向}")`，
   `init` / `verify` / `login` 各一把，请求与响应方向再分开；
   同一会话里 init 的密文换到 verify 接口解不开；
@@ -62,7 +63,7 @@ conda run -n slider_demo python -m pytest -q
 - 时间戳偏差超过 120 秒直接拒绝；
 - **填充粒度按接口区分**：init 1024 / verify 2048 / login 512，服务端解密后还会校验
   明文长度是否落在该接口的粒度上；
-- 握手接口是唯一明文接口，其余接口连错误响应都加密，客户端必须实现完整协议才能看到题目。
+- 握手使用明文。业务结果使用加密信封；无法建立会话或打开信封时返回明文传输错误。
 
 ### 反自动化信号
 
@@ -93,16 +94,18 @@ conda run -n slider_demo python -m pytest -q
 
 ```json
 // verify 通过
-{"result":"ok","ticket":{"value":"t_…","expires_in":300,"scope":"demo.login"},"detail":{…}}
+{"result":"ok","verified":true,"ticket":{"value":"t_…","expires_in":300,"scope":"demo.login"},"detail":{…}}
 
 // verify 被拒
-{"result":"fail","failure":{"code":"POSITION_MISMATCH","message":"拼图位置不正确",
+{"result":"fail","verified":false,"failure":{"code":"POSITION_MISMATCH","message":"拼图位置不正确",
  "stage":"geometry","retryable":true,"remaining_attempts":2},"detail":{…}}
 
 // 传输层失败（无法解密，只能明文返回）
 {"result":"error","failure":{"code":"SESSION_INVALID","message":"会话无效或已过期",
  "stage":"transport","retryable":true}}
 ```
+
+校验通过须同时满足 HTTP 200、解密成功、`result=ok`、`verified=true` 且有非空票据。业务拒绝返回 `verified=false` 与原因；传输错误没有 `verified`，表示客户端未取得校验结论。
 
 `failure.stage` 取值：`transport` / `rate_limit` / `payload` / `challenge` / `integrity` /
 `trust` / `geometry` / `behavior` / `credential`。`retryable` 表示「换新题再试」是否有意义；
@@ -172,7 +175,7 @@ static/transport.js     前端加密传输、PoW、指纹、轨迹摘要
 static/captcha.js       面板状态机、轨迹采集、提交
 static/index.html       页面结构
 static/style.css        面板样式
-tests/                  78 项测试（含加密客户端）
+tests/                  80 项测试（含加密客户端）
 ```
 
 ## 界面

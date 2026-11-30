@@ -2,7 +2,7 @@
  * 加密传输层（协议 v2）。
  *
  * 流程：P-256 ECDH 握手 → 按“接口用途 + 方向”用 HKDF 派生独立 AES-256-GCM 密钥
- * → 每个请求封装成 {v, sid, seq, ts, iv, ct} 信封，AAD 为
+ * → 每个请求封装成 {v, op, sid, seq, ts, iv, ct} 信封，AAD 为
  * `sd2|{用途}|{方向}|{sid}|{seq}`。init / verify / login 的密钥与填充粒度
  * 各不相同，信封不能跨接口复用。
  *
@@ -114,6 +114,7 @@
     );
     return {
       v: PROTOCOL_VERSION,
+      op: purpose,
       sid,
       seq,
       ts: Math.floor(Date.now() / 1000),
@@ -125,6 +126,9 @@
   async function openEnvelope(key, purpose, direction, sid, seq, envelope) {
     if (!envelope || envelope.v !== PROTOCOL_VERSION) {
       throw new Error("信封版本不支持");
+    }
+    if (envelope.op !== purpose || envelope.sid !== sid || envelope.seq !== seq) {
+      throw new Error("响应信封与请求不匹配");
     }
     const plaintext = await crypto.subtle.decrypt(
       {
@@ -313,14 +317,20 @@
       }
 
       // 会话层失败只能返回明文；重建会话后重试一次
-      const failure = body && body.failure;
+      if (response.ok || body?.result !== "error" || !body.failure?.code) {
+        throw new Error("缺少有效的加密响应");
+      }
+      const failure = body.failure;
       const retryable =
         failure &&
         failure.retryable &&
         ["SESSION_INVALID", "SEQ_MISMATCH", "ENVELOPE_INVALID"].includes(failure.code);
       if (allowRetry !== false && retryable) {
         state = null;
-        await ensure();
+        // 轨迹绑定旧会话，需重新取题；取题请求则可以使用新握手的 PoW。
+        if (purpose === "verify") return { status: response.status, data: body };
+        const fresh = await ensure();
+        if (purpose === "init") payload = { pow: fresh.pow, fp: fresh.fingerprint };
         return post(path, payload, purpose, false);
       }
       return { status: response.status, data: body };

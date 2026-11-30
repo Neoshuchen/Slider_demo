@@ -77,6 +77,7 @@ def test_wrong_position_returns_failure_structure() -> None:
     )
     assert status == 400
     assert body["result"] == "fail"
+    assert body["verified"] is False
     assert "ticket" not in body
     failure = body["failure"]
     assert failure["code"] == "POSITION_MISMATCH"
@@ -115,6 +116,7 @@ def test_human_track_passes_and_ticket_is_single_use() -> None:
     assert status == 200, body
     assert body["result"] == "ok"
     assert "failure" not in body
+    assert body["verified"] is True
     assert set(body["ticket"]) == {"value", "expires_in", "scope"}
     assert body["ticket"]["scope"] == "demo.login"
     assert body["detail"]["score"] >= 80
@@ -212,6 +214,7 @@ def test_verify_envelope_cannot_be_reused_for_other_purpose() -> None:
     response = client.post("/api/demo/login", json=envelope, headers=BROWSER_HEADERS)
     assert response.status_code == 400
     assert response.json()["failure"]["code"] == "ENVELOPE_INVALID"
+    assert "verified" not in response.json()
 
 
 def test_expired_token_rejected() -> None:

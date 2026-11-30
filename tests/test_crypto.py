@@ -22,6 +22,7 @@ def _seal(purpose: str, payload: dict, *, seq: int = 1, ts: int | None = None) -
 def test_envelope_roundtrip() -> None:
     envelope = _seal("init", {"a": 1})
     assert envelope["v"] == crypto.PROTOCOL_VERSION
+    assert envelope["op"] == "init"
     assert envelope["seq"] == 1
     assert (
         crypto.open_envelope(
@@ -46,6 +47,17 @@ def test_cross_purpose_envelope_rejected() -> None:
         crypto.open_envelope(
             _key(), envelope, purpose="verify", direction="c2s", sid="s_test", seq=1
         )
+
+
+def test_envelope_purpose_label_and_legacy_format() -> None:
+    """显式用途必须匹配，旧 v2 请求仍通过原有 AAD 校验。"""
+    envelope = _seal("init", {"a": 1})
+    expected = dict(purpose="init", direction="c2s", sid="s_test", seq=1)
+    envelope["op"] = "login"
+    with pytest.raises(crypto.CryptoError):
+        crypto.open_envelope(_key(), envelope, **expected)
+    del envelope["op"]
+    assert crypto.open_envelope(_key(), envelope, **expected) == {"a": 1}
 
 
 def test_wrong_direction_rejected() -> None:

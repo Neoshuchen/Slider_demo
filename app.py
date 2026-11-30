@@ -97,6 +97,7 @@ class Envelope(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     v: int
+    op: str = Field(default="", max_length=16)  # 旧 v2 请求可以省略用途
     sid: str = Field(max_length=64)
     seq: int
     ts: int
@@ -217,7 +218,7 @@ def create_app(
         """统一处理来源校验、会话查找与信封解密（按接口用途取密钥）。"""
         guards.check_headers(request)
         return session_instance.open_envelope(
-            envelope.model_dump(), _client_ip(request), purpose=purpose
+            envelope.model_dump(exclude_unset=True), _client_ip(request), purpose=purpose
         )
 
     def sealed(
@@ -246,6 +247,8 @@ def create_app(
             retry_after=retry_after,
             detail=detail,
         )
+        if purpose == "verify":
+            body["verified"] = False
         return sealed(sess, seq, purpose, body, status)
 
     def plain_failure(code: str, message: str, status: int) -> JSONResponse:
@@ -479,6 +482,7 @@ def create_app(
         ticket = store_instance.issue_ticket(ip)
         body: dict = {
             "result": "ok",
+            "verified": True,
             "ticket": {"value": ticket, "expires_in": TICKET_TTL, "scope": "demo.login"},
         }
         if DEMO_SHOW_SCORE:

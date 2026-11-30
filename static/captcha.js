@@ -266,18 +266,23 @@
         pre: state.pre,
       };
 
-      const { data } = await transport.post("/api/captcha/verify", payload, "verify");
+      const { status, data } = await transport.post("/api/captcha/verify", payload, "verify");
       setDebug({
         request: { x_end: xEnd, duration: last.t, points: payload.track.length },
         response: data,
       });
-      if (data.result === "ok") {
+      if (status === 200 && data.result === "ok" && data.verified === true &&
+          typeof data.ticket?.value === "string" && data.ticket.value) {
         onVerified(data);
-      } else {
+      } else if (status >= 400 && data.result === "fail" && data.verified === false && data.failure?.code) {
         onRejected(data);
+      } else {
+        throw new Error(data.failure?.message || "响应格式异常");
       }
     } catch (error) {
-      els.headText.textContent = "网络异常，请刷新重试";
+      state.challenge = null;
+      els.headText.textContent = "未完成校验，请刷新题目";
+      setDebug({ clientError: String(error) });
       state.verifying = false;
     }
   }
@@ -306,7 +311,7 @@
       return;
     }
 
-    showResult("fail", "验证失败 请重新尝试");
+    showResult("fail", failure.message || "验证未通过，请重新尝试");
 
     // 移除后再强制回流，保证连续失败时抖动动画可以重新播放
     els.panel.classList.remove("is-shaking");

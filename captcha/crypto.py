@@ -143,6 +143,7 @@ def seal(
     ciphertext = AESGCM(key).encrypt(iv, body, aad)
     return {
         "v": PROTOCOL_VERSION,
+        "op": purpose,
         "sid": sid,
         "seq": seq,
         "ts": int(time.time()) if ts is None else ts,
@@ -167,6 +168,9 @@ def open_envelope(
     """
     if not isinstance(envelope, dict) or envelope.get("v") != PROTOCOL_VERSION:
         raise CryptoError("信封版本不支持")
+    # 旧 v2 信封可省略用途；密钥和 AAD 始终由目标接口决定。
+    if envelope.get("op", purpose) != purpose:
+        raise CryptoError("信封用途不匹配")
     if envelope.get("sid") != sid or envelope.get("seq") != seq:
         raise CryptoError("信封会话或序号不匹配")
 
