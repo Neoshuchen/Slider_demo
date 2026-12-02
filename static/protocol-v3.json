@@ -1,0 +1,37 @@
+{
+  "version": 3,
+  "max_clock_skew": 120,
+  "endpoints": {
+    "init":   {"path": "/api/captcha/init",   "request": "challenge_request", "response": "challenge_reply", "bucket": 1024, "max_request": 8192},
+    "verify": {"path": "/api/captcha/verify", "request": "attempt",           "response": "decision",        "bucket": 2048, "max_request": 200000},
+    "login":  {"path": "/api/demo/login",     "request": "credential",        "response": "authorization",   "bucket": 512,  "max_request": 1024}
+  },
+  "errors": {
+    "ENV_REJECTED":       [400, "transport", "stop"],
+    "INVALID_ENVELOPE":   [422, "transport", "stop"],
+    "REQUEST_TOO_LARGE":   [413, "transport", "stop"],
+    "SESSION_INVALID":    [401, "transport", "new_challenge"],
+    "SEQ_MISMATCH":       [409, "transport", "new_challenge"],
+    "ENVELOPE_INVALID":   [400, "transport", "new_challenge"],
+    "TOO_MANY_HANDSHAKE": [429, "rate_limit", "wait"],
+    "TOO_MANY_REQUESTS":  [429, "rate_limit", "wait"],
+    "TOO_MANY_ATTEMPTS":  [429, "rate_limit", "wait"],
+    "INVALID_PAYLOAD":    [400, "payload", "stop"],
+    "POW_INVALID":        [400, "challenge", "new_challenge"],
+    "INVALID_TOKEN":      [400, "challenge", "new_challenge"],
+    "CHALLENGE_EXPIRED":  [410, "challenge", "new_challenge"],
+    "CHALLENGE_CONSUMED": [409, "challenge", "new_challenge"],
+    "ATTEMPT_REJECTED":   [400, "verification", "new_challenge"],
+    "INVALID_TICKET":     [403, "credential", "new_challenge"]
+  },
+  "transport_errors": [
+    "ENV_REJECTED", "INVALID_ENVELOPE", "REQUEST_TOO_LARGE", "SESSION_INVALID",
+    "SEQ_MISMATCH", "ENVELOPE_INVALID", "TOO_MANY_REQUESTS"
+  ],
+  "business_errors": {
+    "init": ["INVALID_PAYLOAD", "POW_INVALID", "ENV_REJECTED", "TOO_MANY_ATTEMPTS"],
+    "verify": ["INVALID_PAYLOAD", "INVALID_TOKEN", "CHALLENGE_EXPIRED", "CHALLENGE_CONSUMED",
+               "ATTEMPT_REJECTED", "TOO_MANY_ATTEMPTS"],
+    "login": ["INVALID_PAYLOAD", "INVALID_TICKET"]
+  }
+}

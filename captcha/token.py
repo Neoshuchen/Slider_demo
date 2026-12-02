@@ -1,8 +1,7 @@
 """挑战 token 的签发与校验。
 
 token 结构为 ``base64url(payload JSON) + "." + base64url(HMAC-SHA256)``。
-缺口坐标随 payload 一起签名，服务端凭签名即可确认坐标未被客户端篡改，
-不必为了校验坐标而额外查询存储。
+签名绑定挑战 ID、批次和过期时间。服务端从一次性挑战记录读取缺口坐标。
 """
 
 from __future__ import annotations
@@ -64,6 +63,8 @@ def verify(token: str, secret: bytes, *, now: int | None = None) -> dict[str, An
     except ValueError as exc:
         raise TokenError("token 格式错误") from exc
 
+    if not body.isascii():
+        raise TokenError("token 编码错误")
     expected = hmac.new(secret, body.encode("ascii"), hashlib.sha256).digest()
     if not hmac.compare_digest(expected, _b64d(signature)):
         raise TokenError("token 签名不匹配")
@@ -76,6 +77,8 @@ def verify(token: str, secret: bytes, *, now: int | None = None) -> dict[str, An
         raise TokenError("token 内容格式错误")
 
     current = int(time.time()) if now is None else now
-    if int(payload.get("exp", 0)) < current:
+    if type(payload.get("exp")) is not int:
+        raise TokenError("token 有效期格式错误")
+    if payload["exp"] <= current:
         raise ExpiredToken("token 已过期")
     return payload

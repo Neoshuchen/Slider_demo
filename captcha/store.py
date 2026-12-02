@@ -22,6 +22,8 @@ COOLDOWN_SECONDS = 5       # 软上限后的冷却时间
 BAN_SECONDS = 1800         # 封禁时长
 INIT_LIMIT = 20            # 单个 IP 在窗口内允许的取题次数
 INIT_WINDOW = 60           # 取题频率窗口（秒）
+REQUEST_LIMIT = 120        # 每 IP 每分钟的全部 API 请求，包含无效请求
+REQUEST_WINDOW = 60
 
 
 @dataclass(frozen=True)
@@ -36,7 +38,8 @@ class Challenge:
     piece_w: int
     piece_h: int
     lot: str
-    ip: str
+    sid: str
+    issued_at: float
     expires_at: float
 
 
@@ -65,6 +68,7 @@ class ChallengeStore:
         ban_seconds: int = BAN_SECONDS,
         init_limit: int = INIT_LIMIT,
         init_window: int = INIT_WINDOW,
+        request_limit: int = REQUEST_LIMIT,
     ) -> None:
         # clock 可注入，便于测试时间窗口而不依赖真实等待
         self._clock = clock
@@ -77,17 +81,20 @@ class ChallengeStore:
         self.ban_seconds = ban_seconds
         self.init_limit = init_limit
         self.init_window = init_window
+        self.request_limit = request_limit
 
         self._lock = threading.Lock()
         self._challenges: dict[str, Challenge] = {}
         self._failures: dict[str, _FailureState] = {}
         self._init_hits: dict[str, deque[float]] = {}
+        self._request_hits: dict[str, deque[float]] = {}
+        self._next_cleanup = 0.0
         self._tickets: dict[str, tuple[str, float]] = {}
 
     def create(
         self,
         *,
-        ip: str,
+        sid: str,
         answer_x: int,
         answer_y: int,
         piece_x: int,
@@ -110,7 +117,8 @@ class ChallengeStore:
             piece_w=piece_w,
             piece_h=piece_h,
             lot=lot,
-            ip=ip,
+            sid=sid,
+            issued_at=now,
             expires_at=now + self.challenge_ttl,
         )
         with self._lock:
@@ -118,38 +126,74 @@ class ChallengeStore:
             self._challenges[challenge.challenge_id] = challenge
         return challenge
 
-    def take(self, challenge_id: str) -> Challenge | None:
-        """取出并删除挑战，天然保证一次请求只能校验一次。"""
+    def age_ms(self, challenge: Challenge) -> int:
+        """用出题时的单调时钟返回 challenge 已存在的毫秒数，用于核对拖动耗时。"""
+        return int((self._clock() - challenge.issued_at) * 1000)
+
+    def take(self, challenge_id: str, sid: str) -> Challenge | None:
+        """仅为签发时的 sid 原子消费 challenge_id，过期、已用或归属不符时返回 None。"""
         now = self._clock()
         with self._lock:
             self._purge_challenges(now)
-            return self._challenges.pop(challenge_id, None)
+            record = self._challenges.get(challenge_id)
+            if record is None or record.sid != sid:
+                return None
+            return self._challenges.pop(challenge_id)
+
+    @staticmethod
+    def _reserve(hits: deque[float], now: float, window: int, limit: int) -> int:
+        """在锁内预留一个滑动窗口名额，满额返回最短等待秒数。"""
+        while hits and now - hits[0] >= window:
+            hits.popleft()
+        if len(hits) >= limit:
+            return max(1, math.ceil(window - (now - hits[0])))
+        hits.append(now)
+        return 0
+
+    def request_wait(self, ip: str) -> int:
+        """预留 ip 的 API 请求额度，返回等待秒数；零表示可继续读取请求体。"""
+        now = self._clock()
+        with self._lock:
+            # 回收不再访问的 IP，保留仍在封禁期内的记录。
+            if now >= self._next_cleanup:
+                for table, window in ((self._request_hits, REQUEST_WINDOW), (self._init_hits, self.init_window)):
+                    stale = [key for key, hits in table.items() if not hits or now - hits[-1] >= window]
+                    for key in stale:
+                        del table[key]
+                for key, state in list(self._failures.items()):
+                    if now - state.last_failure >= self.fail_window and now >= state.banned_until:
+                        del self._failures[key]
+                self._next_cleanup = now + REQUEST_WINDOW
+            return self._reserve(self._request_hits.setdefault(ip, deque()), now, REQUEST_WINDOW, self.request_limit)
+
+    def failure_wait(self, ip: str) -> int:
+        """返回 ip 的失败冷却或封禁剩余秒数，取题和校验都受此限制。"""
+        with self._lock:
+            return self._failure_wait(ip, self._clock())
+
+    def _failure_wait(self, ip: str, now: float) -> int:
+        """在调用方持锁时计算等待时间，以便与取题配额在同一临界区内核对。"""
+        state = self._failures.get(ip)
+        if state is None:
+            return 0
+        while state.hits and now - state.hits[0] >= self.fail_window:
+            state.hits.popleft()
+        until = state.banned_until
+        if len(state.hits) >= self.fail_limit:
+            until = max(until, state.last_failure + self.cooldown)
+        return max(0, math.ceil(until - now))
 
     def allow_init(self, ip: str) -> tuple[bool, int]:
         """判断该 IP 能否获取新题。
 
         :return: (是否允许, 需要等待的秒数)；允许时秒数为 0。
         """
-        now = self._clock()
         with self._lock:
-            state = self._failures.get(ip)
-            if state is not None:
-                while state.hits and now - state.hits[0] > self.fail_window:
-                    state.hits.popleft()
-                if state.banned_until > now:
-                    return False, max(1, math.ceil(state.banned_until - now))
-                if len(state.hits) >= self.fail_limit and state.last_failure:
-                    remaining = self.cooldown - (now - state.last_failure)
-                    if remaining > 0:
-                        return False, max(1, math.ceil(remaining))
-
-            hits = self._init_hits.setdefault(ip, deque())
-            while hits and now - hits[0] > self.init_window:
-                hits.popleft()
-            if len(hits) >= self.init_limit:
-                return False, max(1, math.ceil(self.init_window - (now - hits[0])))
-            hits.append(now)
-            return True, 0
+            now = self._clock()
+            wait = self._failure_wait(ip, now)
+            if not wait:
+                wait = self._reserve(self._init_hits.setdefault(ip, deque()), now, self.init_window, self.init_limit)
+            return wait == 0, wait
 
     def record_failure(self, ip: str) -> int:
         """记录一次失败，返回窗口内的累计失败次数。"""
@@ -173,21 +217,24 @@ class ChallengeStore:
             keep = len(state.hits) // 2
             state.hits = deque(list(state.hits)[-keep:]) if keep else deque()
 
-    def issue_ticket(self, ip: str) -> str:
-        """签发绑定 IP 的一次性凭据。"""
+    def issue_ticket(self, sid: str) -> str:
+        """返回为 sid 签发的单次登录票据。"""
         now = self._clock()
         ticket = "t_" + secrets.token_urlsafe(24)
         with self._lock:
             self._purge_tickets(now)
-            self._tickets[ticket] = (ip, now + self.ticket_ttl)
+            self._tickets[ticket] = (sid, now + self.ticket_ttl)
         return ticket
 
-    def use_ticket(self, ticket: str, ip: str) -> bool:
-        """消费凭据，只有首次且 IP 匹配时返回 True。"""
+    def use_ticket(self, ticket: str, sid: str) -> bool:
+        """在锁内核对 ticket 的所有者和期限，仅在 sid 首次成功兑换时返回 True。"""
         now = self._clock()
         with self._lock:
-            item = self._tickets.pop(ticket, None)
-            return item is not None and item[0] == ip and item[1] > now
+            item = self._tickets.get(ticket)
+            if item is None or item[0] != sid or item[1] <= now:
+                return False
+            del self._tickets[ticket]
+            return True
 
     def _purge_challenges(self, now: float) -> None:
         expired = [cid for cid, item in self._challenges.items() if item.expires_at <= now]

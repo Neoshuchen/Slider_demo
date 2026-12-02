@@ -1,4 +1,4 @@
-"""测试用加密客户端：与前端 ``transport.js`` 实现同一套协议（v2）。
+"""测试用加密客户端：与前端 ``transport.js`` 实现同一套协议（v3）。
 
 握手 → 按接口用途派生密钥 → 信封收发 → PoW 求解 → 轨迹链式摘要。
 """
@@ -55,19 +55,21 @@ class SecureClient:
     def handshake(self) -> None:
         """执行一次握手并派生会话共享密钥。"""
         private = crypto.generate_keypair()
+        nonce = crypto.b64e(os.urandom(16))
         response = self._client.post(
             "/api/captcha/handshake",
             json={
                 "v": crypto.PROTOCOL_VERSION,
                 "pub": crypto.b64e(crypto.export_public(private)),
                 "ts": int(time.time()),
-                "nonce": crypto.b64e(os.urandom(16)),
+                "nonce": nonce,
             },
             headers=BROWSER_HEADERS,
         )
         assert response.status_code == 200, response.text
         data = response.json()
         assert data["result"] == "ok"
+        assert data["nonce"] == nonce
 
         server_public = crypto.load_public(crypto.b64d(data["pub"]))
         self.shared = private.exchange(ec.ECDH(), server_public)
@@ -118,14 +120,14 @@ class SecureClient:
                 direction="s2c",
                 sid=self.sid,
                 seq=self.seq,
+                status=response.status_code,
             )
         return response.status_code, data
 
     def init(self, fingerprint: dict | None = None) -> tuple[int, dict]:
         """请求一道新题。"""
-        # PoW 结果在握手中产生，必须先握手再组载荷
-        if not self.sid:
-            self.handshake()
+        # 每次出题消耗一份工作量证明，刷新也需要新一轮握手。
+        self.handshake()
         return self.post(
             "/api/captcha/init",
             {"pow": crypto.b64e(self.pow), "fp": fingerprint or FINGERPRINT},
@@ -165,7 +167,6 @@ def verify_payload(
         "token": token_value if token_value is not None else challenge["token"],
         "track": track,
         "x_end": x_end,
-        "duration": track[-1]["t"],
         "chain": chain or client.chain(challenge["lot"], challenge["challenge_id"], track),
         "trusted": trusted,
         "pre": pre if pre is not None else {"pointer": "mouse", "moves": 6},

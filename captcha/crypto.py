@@ -1,13 +1,7 @@
 """传输层加密、完整性校验与工作量证明。
 
-协议 v2 的差异：**每个接口使用独立密钥与应用层参数**。
-
-- 密钥：``HKDF(shared, salt=sid, info="sd2/{用途}/{方向}")``，
-  init / verify / login 各自一把，请求与响应方向再分开；
-- AAD：``sd2|{用途}|{方向}|{sid}|{seq}``，信封不能跨接口、跨方向、跨序号顶替；
-- 填充：每个接口使用不同粒度（init 1024 / verify 2048 / login 512），
-  服务端解密后还会校验长度是否落在该接口的粒度上；
-- 轨迹摘要：密钥 ``HKDF(shared, salt=lot, info="sd2/traj")``，绑定会话、挑战与 lot。
+v3 为每个路由和方向派生独立密钥。路由、方向、会话、序号、时间戳和
+响应 HTTP 状态共同参与 GCM 认证。线上格式见 README 的协议表。
 """
 
 from __future__ import annotations
@@ -28,15 +22,14 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-PROTOCOL_VERSION = 2
+from captcha.protocol import ENDPOINTS, SPEC
+
+PROTOCOL_VERSION = SPEC["version"]
 IV_LENGTH = 12
 KEY_LENGTH = 32
-MAX_CLOCK_SKEW = 120    # 信封时间戳允许偏差（秒）
+MAX_CLOCK_SKEW = SPEC["max_clock_skew"]    # 信封时间戳允许偏差（秒）
 POW_BITS = 12           # 工作量证明难度：哈希前导零位数
-PURPOSES = ("init", "verify", "login")
 DIRECTIONS = ("c2s", "s2c")
-# 不同接口使用不同填充粒度，密文长度本身也带上接口特征
-PAD_BUCKETS = {"init": 1024, "verify": 2048, "login": 512}
 
 
 class CryptoError(ValueError):
@@ -52,11 +45,13 @@ def b64e(raw: bytes) -> str:
 
 def b64d(text: str) -> bytes:
     """解码 :func:`b64e` 的结果，非法输入统一抛 CryptoError。"""
-    padding = "=" * (-len(text) % 4)
     try:
-        return base64.urlsafe_b64decode(text + padding)
-    except (binascii.Error, ValueError) as exc:
+        raw = base64.b64decode(text + "=" * (-len(text) % 4), altchars=b"-_", validate=True)
+    except (binascii.Error, TypeError, ValueError) as exc:
         raise CryptoError("编码错误") from exc
+    if b64e(raw) != text:
+        raise CryptoError("需要无填充的 Base64URL 编码")
+    return raw
 
 
 # ---------- 密钥协商 ----------
@@ -95,7 +90,7 @@ def derive_purpose_key(
     :param purpose: ``init`` / ``verify`` / ``login``。
     :param direction: ``c2s``（请求）或 ``s2c``（响应）。
     """
-    if purpose not in PURPOSES:
+    if purpose not in ENDPOINTS:
         raise CryptoError("未知接口用途")
     if direction not in DIRECTIONS:
         raise CryptoError("未知传输方向")
@@ -103,7 +98,7 @@ def derive_purpose_key(
         algorithm=hashes.SHA256(),
         length=KEY_LENGTH,
         salt=sid.encode("ascii"),
-        info=f"sd2/{purpose}/{direction}".encode("ascii"),
+        info=f"sd3/{purpose}/{direction}".encode("ascii"),
     ).derive(shared)
 
 
@@ -114,12 +109,26 @@ def _padded(payload: dict[str, Any], unit: int) -> dict[str, Any]:
     if "_p" in payload:
         raise CryptoError("保留字段 _p 不允许由调用方提供")
     raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    overhead = len(',"_p":""')
+    overhead = len(',"_p":""') if payload else len('"_p":""')
     # 先把固定开销算进目标长度，保证补出来的明文一定是 unit 的整数倍
-    target = max(unit, ((len(raw) + overhead) // unit + 1) * unit)
+    target = ((len(raw) + overhead + unit - 1) // unit) * unit
     padded = dict(payload)
     padded["_p"] = "a" * (target - len(raw) - overhead)
     return padded
+
+
+def _context(purpose: str, direction: str, sid: str, seq: int, ts: int, status: int) -> tuple[str, bytes]:
+    """由本地路由和实际 HTTP 状态构造密文字段名与认证数据。请求的状态位固定为 0。"""
+    if purpose not in ENDPOINTS or direction not in DIRECTIONS:
+        raise CryptoError("未知接口或方向")
+    endpoint = ENDPOINTS[purpose]
+    if direction == "c2s" and status == 0:
+        field = endpoint.request
+    elif direction == "s2c" and 100 <= status <= 599:
+        field = endpoint.response
+    else:
+        raise CryptoError("传输方向与 HTTP 状态不匹配")
+    return field, f"sd3|POST|{endpoint.path}|{direction}|{sid}|{seq}|{ts}|{status}".encode("ascii")
 
 
 def seal(
@@ -131,24 +140,24 @@ def seal(
     seq: int,
     payload: dict[str, Any],
     ts: int | None = None,
+    status: int = 0,
 ) -> dict[str, Any]:
-    """把 payload 封装成加密信封。"""
-    if purpose not in PAD_BUCKETS:
-        raise CryptoError("未知接口用途")
+    """使用 key 加密 payload，返回绑定 purpose、direction、sid、seq、ts 和 status 的信封。"""
+    timestamp = int(time.time()) if ts is None else ts
+    field, aad = _context(purpose, direction, sid, seq, timestamp, status)
     body = json.dumps(
-        _padded(payload, PAD_BUCKETS[purpose]), separators=(",", ":"), ensure_ascii=False
+        _padded(payload, ENDPOINTS[purpose].bucket), separators=(",", ":"), ensure_ascii=False
     ).encode("utf-8")
     iv = os.urandom(IV_LENGTH)
-    aad = f"sd2|{purpose}|{direction}|{sid}|{seq}".encode("ascii")
     ciphertext = AESGCM(key).encrypt(iv, body, aad)
     return {
         "v": PROTOCOL_VERSION,
         "op": purpose,
         "sid": sid,
         "seq": seq,
-        "ts": int(time.time()) if ts is None else ts,
+        "ts": timestamp,
         "iv": b64e(iv),
-        "ct": b64e(ciphertext),
+        field: b64e(ciphertext),
     }
 
 
@@ -161,6 +170,7 @@ def open_envelope(
     sid: str,
     seq: int,
     now: int | None = None,
+    status: int = 0,
 ) -> dict[str, Any]:
     """校验并解密信封，返回原始 payload。
 
@@ -168,8 +178,7 @@ def open_envelope(
     """
     if not isinstance(envelope, dict) or envelope.get("v") != PROTOCOL_VERSION:
         raise CryptoError("信封版本不支持")
-    # 旧 v2 信封可省略用途；密钥和 AAD 始终由目标接口决定。
-    if envelope.get("op", purpose) != purpose:
+    if envelope.get("op") != purpose:
         raise CryptoError("信封用途不匹配")
     if envelope.get("sid") != sid or envelope.get("seq") != seq:
         raise CryptoError("信封会话或序号不匹配")
@@ -179,24 +188,28 @@ def open_envelope(
     if not isinstance(ts, int) or abs(current - ts) > MAX_CLOCK_SKEW:
         raise CryptoError("信封时间戳超出允许范围")
 
-    aad = f"sd2|{purpose}|{direction}|{sid}|{seq}".encode("ascii")
+    field, aad = _context(purpose, direction, sid, seq, ts, status)
+    if set(envelope) != {"v", "op", "sid", "seq", "ts", "iv", field}:
+        raise CryptoError("信封字段不匹配")
     try:
-        plaintext = AESGCM(key).decrypt(b64d(envelope["iv"]), b64d(envelope["ct"]), aad)
+        iv = b64d(envelope["iv"])
+        if len(iv) != IV_LENGTH:
+            raise CryptoError("IV 长度错误")
+        plaintext = AESGCM(key).decrypt(iv, b64d(envelope[field]), aad)
     except (InvalidTag, KeyError, TypeError, ValueError) as exc:
         raise CryptoError("信封解密失败") from exc
 
-    unit = PAD_BUCKETS[purpose]
+    unit = ENDPOINTS[purpose].bucket
     if len(plaintext) % unit != 0:
         # 明文长度不符合该接口的填充约定，说明客户端用了别的接口参数
         raise CryptoError("明文长度不符合接口约定")
 
     try:
         payload = json.loads(plaintext)
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
         raise CryptoError("信封内容损坏") from exc
-    if not isinstance(payload, dict):
+    if not isinstance(payload, dict) or not isinstance(payload.pop("_p", None), str):
         raise CryptoError("信封内容格式错误")
-    payload.pop("_p", None)
     return payload
 
 
@@ -238,7 +251,7 @@ def derive_traj_key(shared: bytes, lot: str) -> bytes:
         algorithm=hashes.SHA256(),
         length=KEY_LENGTH,
         salt=lot.encode("ascii"),
-        info=b"sd2/traj",
+        info=b"sd3/traj",
     ).derive(shared)
 
 
@@ -262,7 +275,7 @@ def chain_digest(
     """
     tag = hmac.new(
         traj_key,
-        f"sd2/traj|{sid}|{challenge_id}|{lot}".encode("utf-8"),
+        f"sd3/traj|{sid}|{challenge_id}|{lot}".encode("utf-8"),
         hashlib.sha256,
     ).digest()
     for index, (x, y, t) in enumerate(samples):

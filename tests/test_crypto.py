@@ -1,4 +1,4 @@
-"""加密原语的单元测试（协议 v2：分用途密钥与填充）。"""
+"""加密原语的单元测试（协议 v3：分用途密钥与填充）。"""
 
 from __future__ import annotations
 
@@ -33,8 +33,9 @@ def test_envelope_roundtrip() -> None:
 
 
 def test_padding_bucket_differs_per_purpose() -> None:
-    for purpose, unit in crypto.PAD_BUCKETS.items():
-        ciphertext = crypto.b64d(_seal(purpose, {"a": 1})["ct"])
+    for purpose, endpoint in crypto.ENDPOINTS.items():
+        unit = endpoint.bucket
+        ciphertext = crypto.b64d(_seal(purpose, {"a": 1})[endpoint.request])
         # 密文 = 填充后的明文 + GCM 认证标签（16 字节）
         assert (len(ciphertext) - 16) % unit == 0
         assert len(ciphertext) - 16 >= unit
@@ -43,28 +44,35 @@ def test_padding_bucket_differs_per_purpose() -> None:
 def test_cross_purpose_envelope_rejected() -> None:
     """init 的信封不能当作 verify 的信封解开：密钥和 AAD 都不同。"""
     envelope = _seal("init", {"a": 1})
+    envelope["op"] = "verify"
+    envelope["attempt"] = envelope.pop("challenge_request")
     with pytest.raises(crypto.CryptoError):
         crypto.open_envelope(
             _key(), envelope, purpose="verify", direction="c2s", sid="s_test", seq=1
         )
 
 
-def test_envelope_purpose_label_and_legacy_format() -> None:
-    """显式用途必须匹配，旧 v2 请求仍通过原有 AAD 校验。"""
+def test_envelope_requires_v3_and_explicit_matching_purpose() -> None:
+    """v3 是新的认证格式，禁用隐式用途和降级。"""
     envelope = _seal("init", {"a": 1})
     expected = dict(purpose="init", direction="c2s", sid="s_test", seq=1)
     envelope["op"] = "login"
     with pytest.raises(crypto.CryptoError):
         crypto.open_envelope(_key(), envelope, **expected)
     del envelope["op"]
-    assert crypto.open_envelope(_key(), envelope, **expected) == {"a": 1}
+    with pytest.raises(crypto.CryptoError):
+        crypto.open_envelope(_key(), envelope, **expected)
+    envelope.update(v=2, op="init")
+    with pytest.raises(crypto.CryptoError):
+        crypto.open_envelope(_key(), envelope, **expected)
 
 
 def test_wrong_direction_rejected() -> None:
     envelope = _seal("init", {"a": 1})
+    envelope["challenge_reply"] = envelope.pop("challenge_request")
     with pytest.raises(crypto.CryptoError):
         crypto.open_envelope(
-            _key(), envelope, purpose="init", direction="s2c", sid="s_test", seq=1
+            _key(), envelope, purpose="init", direction="s2c", sid="s_test", seq=1, status=200
         )
 
 
@@ -78,9 +86,9 @@ def test_wrong_seq_rejected() -> None:
 
 def test_tampered_ciphertext_rejected() -> None:
     envelope = _seal("verify", {"a": 1})
-    ciphertext = bytearray(crypto.b64d(envelope["ct"]))
+    ciphertext = bytearray(crypto.b64d(envelope["attempt"]))
     ciphertext[0] ^= 0xFF
-    envelope["ct"] = crypto.b64e(bytes(ciphertext))
+    envelope["attempt"] = crypto.b64e(bytes(ciphertext))
     with pytest.raises(crypto.CryptoError):
         crypto.open_envelope(
             _key(), envelope, purpose="verify", direction="c2s", sid="s_test", seq=1
@@ -95,6 +103,19 @@ def test_stale_timestamp_rejected() -> None:
         )
 
 
+@pytest.mark.parametrize("purpose", ["init", "verify", "login"])
+def test_responses_authenticate_status_and_timestamp(purpose: str) -> None:
+    """响应元数据参与 GCM 认证，即使时间仍在有效窗口内也不能替换。"""
+    context = dict(purpose=purpose, direction="s2c", sid="s_test", seq=1)
+    envelope = crypto.seal(_key(), **context, payload={"result": "fail"}, status=400)
+    assert set(envelope) == {"v", "op", "sid", "seq", "ts", "iv", crypto.ENDPOINTS[purpose].response}
+    assert crypto.open_envelope(_key(), envelope, **context, status=400) == {"result": "fail"}
+    with pytest.raises(crypto.CryptoError):
+        crypto.open_envelope(_key(), envelope, **context, status=200)
+    with pytest.raises(crypto.CryptoError):
+        crypto.open_envelope(_key(), dict(envelope, ts=envelope["ts"] + 1), **context, status=400)
+
+
 def test_unknown_purpose_rejected() -> None:
     with pytest.raises(crypto.CryptoError):
         crypto.seal(_key(), purpose="reset", direction="c2s", sid="s_test", seq=1, payload={})
@@ -106,10 +127,10 @@ def test_derived_keys_differ_by_purpose_and_direction() -> None:
     shared = bytes(range(32))
     keys = {
         crypto.derive_purpose_key(shared, "s_abc", purpose, direction)
-        for purpose in crypto.PURPOSES
+        for purpose in crypto.ENDPOINTS
         for direction in ("c2s", "s2c")
     }
-    assert len(keys) == len(crypto.PURPOSES) * 2
+    assert len(keys) == len(crypto.ENDPOINTS) * 2
     assert all(len(key) == crypto.KEY_LENGTH for key in keys)
 
 

@@ -1,21 +1,13 @@
-/**
- * 加密传输层（协议 v2）。
- *
- * 流程：P-256 ECDH 握手 → 按“接口用途 + 方向”用 HKDF 派生独立 AES-256-GCM 密钥
- * → 每个请求封装成 {v, op, sid, seq, ts, iv, ct} 信封，AAD 为
- * `sd2|{用途}|{方向}|{sid}|{seq}`。init / verify / login 的密钥与填充粒度
- * 各不相同，信封不能跨接口复用。
- *
- * 另提供：工作量证明求解、设备指纹采集、轨迹链式摘要。
- */
+/** 滑块 v3 传输层。每轮握手使用一份 PoW，三个接口各自绑定路由、方向与 HTTP 状态。 */
 (function () {
   "use strict";
 
-  const PROTOCOL_VERSION = 2;
+  const PROTOCOL_VERSION = 3;
+  let endpoints;
+  const { load, shape, expect, fresh, readHandshake, readFailure, readBusiness } = window.SliderProtocol;
   const TEXT = new TextEncoder();
-  // 每个接口使用不同填充粒度，密文长度也带上接口特征
-  const PAD_BUCKETS = { init: 1024, verify: 2048, login: 512 };
   const PAD_OVERHEAD = 8; // 追加 `,"_p":""` 的固定字符数
+  const REQUEST_TIMEOUT_MS = 30_000; // 异常连接必须释放页面的验证中状态
 
   // ---------- 编码工具 ----------
 
@@ -35,6 +27,7 @@
     for (let index = 0; index < binary.length; index++) {
       bytes[index] = binary.charCodeAt(index);
     }
+    expect(b64e(bytes) === text);
     return bytes;
   }
 
@@ -65,21 +58,10 @@
     return new Uint8Array(bits);
   }
 
-  async function importAesKey(raw) {
-    return crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
-  }
-
-  /** 按接口用途与方向取密钥，首次使用时派生并缓存到当前会话。 */
+  /** 按本轮共享密钥、用途与方向派生 AES 密钥，仅供当前收发使用。 */
   async function keyFor(current, purpose, direction) {
-    const id = `${purpose}/${direction}`;
-    let key = current.keys.get(id);
-    if (!key) {
-      key = await importAesKey(
-        await hkdf(current.shared, current.sid, `sd2/${purpose}/${direction}`)
-      );
-      current.keys.set(id, key);
-    }
-    return key;
+    const raw = await hkdf(current.shared, current.sid, `sd3/${purpose}/${direction}`);
+    return crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
   }
 
   // ---------- 信封 ----------
@@ -91,57 +73,46 @@
     const raw = JSON.stringify(payload);
     const length = TEXT.encode(raw).length;
     // 先把固定开销算进目标长度，保证补出来的明文是 unit 的整数倍
-    const target = Math.max(unit, (Math.floor((length + PAD_OVERHEAD) / unit) + 1) * unit);
+    const overhead = Object.keys(payload).length ? PAD_OVERHEAD : PAD_OVERHEAD - 1;
+    const target = Math.ceil((length + overhead) / unit) * unit;
     const padded = Object.assign({}, payload, {
-      _p: "a".repeat(target - length - PAD_OVERHEAD),
+      _p: "a".repeat(target - length - overhead),
     });
     return JSON.stringify(padded);
   }
 
-  async function seal(key, purpose, direction, sid, seq, payload) {
-    if (!PAD_BUCKETS[purpose]) {
-      throw new Error("未知接口用途");
-    }
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    const ciphertext = await crypto.subtle.encrypt(
-      {
-        name: "AES-GCM",
-        iv,
-        additionalData: TEXT.encode(`sd2|${purpose}|${direction}|${sid}|${seq}`),
-      },
-      key,
-      TEXT.encode(padPayload(payload, PAD_BUCKETS[purpose]))
-    );
-    return {
-      v: PROTOCOL_VERSION,
-      op: purpose,
-      sid,
-      seq,
-      ts: Math.floor(Date.now() / 1000),
-      iv: b64e(iv),
-      ct: b64e(new Uint8Array(ciphertext)),
-    };
+  function aad(endpoint, direction, sid, seq, ts, status) {
+    return TEXT.encode(`sd3|POST|${endpoint.path}|${direction}|${sid}|${seq}|${ts}|${status}`);
   }
 
-  async function openEnvelope(key, purpose, direction, sid, seq, envelope) {
-    if (!envelope || envelope.v !== PROTOCOL_VERSION) {
-      throw new Error("信封版本不支持");
-    }
-    if (envelope.op !== purpose || envelope.sid !== sid || envelope.seq !== seq) {
-      throw new Error("响应信封与请求不匹配");
-    }
-    const plaintext = await crypto.subtle.decrypt(
-      {
-        name: "AES-GCM",
-        iv: b64d(envelope.iv),
-        additionalData: TEXT.encode(`sd2|${purpose}|${direction}|${sid}|${seq}`),
-      },
-      key,
-      b64d(envelope.ct)
+  async function seal(key, purpose, sid, seq, payload) {
+    const endpoint = endpoints[purpose];
+    const ts = Math.floor(Date.now() / 1000);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ciphertext = await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv, additionalData: aad(endpoint, "c2s", sid, seq, ts, 0) },
+      key, TEXT.encode(padPayload(payload, endpoint.bucket))
     );
-    const payload = JSON.parse(new TextDecoder().decode(plaintext));
+    return { v: PROTOCOL_VERSION, op: purpose, sid, seq, ts, iv: b64e(iv),
+      [endpoint.request]: b64e(new Uint8Array(ciphertext)) };
+  }
+
+  async function openEnvelope(key, purpose, sid, seq, envelope, status) {
+    const endpoint = endpoints[purpose];
+    expect(shape(envelope, ["v", "op", "sid", "seq", "ts", "iv", endpoint.response]));
+    expect(envelope.v === PROTOCOL_VERSION && envelope.op === purpose &&
+      envelope.sid === sid && envelope.seq === seq && fresh(envelope.ts));
+    const iv = b64d(envelope.iv);
+    expect(iv.length === 12);
+    const plaintext = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv, additionalData: aad(endpoint, "s2c", sid, seq, envelope.ts, status) },
+      key, b64d(envelope[endpoint.response])
+    );
+    expect(plaintext.byteLength > 0 && plaintext.byteLength % endpoint.bucket === 0);
+    const payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(plaintext));
+    expect(typeof payload?._p === "string");
     delete payload._p;
-    return payload;
+    return readBusiness(payload, status, purpose);
   }
 
   // ---------- 工作量证明 ----------
@@ -183,7 +154,7 @@
     ctx.fillStyle = "#f60";
     ctx.fillRect(0, 0, 180, 60);
     ctx.fillStyle = "#069";
-    ctx.fillText("slider-captcha-v2", 4, 4);
+    ctx.fillText("slider-captcha-v3", 4, 4);
     ctx.fillStyle = "rgba(102,204,0,0.7)";
     ctx.beginPath();
     ctx.arc(120, 30, 18, 0, Math.PI * 2);
@@ -224,32 +195,33 @@
 
   // ---------- 会话 ----------
 
+  function send(path, payload) {
+    return fetch(path, {
+      method: "POST", mode: "same-origin", redirect: "error", cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload), signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+  }
+
+  /** 创建一次独立验证轮次，返回取题、提交轨迹和核销票据三个方法。 */
   function createTransport() {
     let state = null;
-    let connecting = null;
 
     async function handshake() {
+      ({ endpoints } = await load());
       const pair = await crypto.subtle.generateKey(
         { name: "ECDH", namedCurve: "P-256" },
-        true,
+        false,
         ["deriveBits"]
       );
       const publicKey = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
 
-      const response = await fetch("/api/captcha/handshake", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          v: PROTOCOL_VERSION,
-          pub: b64e(publicKey),
-          ts: Math.floor(Date.now() / 1000),
-          nonce: b64e(crypto.getRandomValues(new Uint8Array(16))),
-        }),
+      const nonce = b64e(crypto.getRandomValues(new Uint8Array(16)));
+      const response = await send("/api/captcha/handshake", {
+        v: PROTOCOL_VERSION, pub: b64e(publicKey), ts: Math.floor(Date.now() / 1000), nonce,
       });
-      const data = await response.json();
-      if (!response.ok || data.result !== "ok" || data.v !== PROTOCOL_VERSION) {
-        throw new Error((data.failure && data.failure.message) || "握手失败");
-      }
+      const data = readHandshake(await response.json(), response.status, nonce);
+      if (data.result === "error") return data;
 
       const serverKey = await crypto.subtle.importKey(
         "raw",
@@ -262,83 +234,26 @@
         await crypto.subtle.deriveBits({ name: "ECDH", public: serverKey }, pair.privateKey, 256)
       );
 
-      state = {
-        sid: data.sid,
-        shared,
-        keys: new Map(),
-        seq: 0,
-        pow: b64e(await solvePow(b64d(data.pow.seed), data.pow.bits)),
-        fingerprint: await collectFingerprint(),
-      };
-      return state;
+      state = { sid: data.sid, shared, seq: 0 };
+      const pow = b64e(await solvePow(b64d(data.pow.seed), data.pow.bits));
+      return post("init", { pow, fp: await collectFingerprint() });
     }
 
-    async function ensure() {
-      if (state) {
-        return state;
-      }
-      if (!connecting) {
-        connecting = handshake().finally(() => {
-          connecting = null;
-        });
-      }
-      return connecting;
-    }
-
-    async function post(path, payload, purpose, allowRetry) {
-      const current = await ensure();
+    async function post(purpose, payload) {
+      const current = state;
+      if (!current) throw new Error("会话未建立");
       const seq = ++current.seq;
-      const envelope = await seal(
-        await keyFor(current, purpose, "c2s"),
-        purpose,
-        "c2s",
-        current.sid,
-        seq,
-        payload
-      );
-
-      const response = await fetch(path, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(envelope),
-      });
+      const envelope = await seal(await keyFor(current, purpose, "c2s"), purpose, current.sid, seq, payload);
+      const response = await send(endpoints[purpose].path, envelope);
       const body = await response.json();
-
-      if (body && body.v === PROTOCOL_VERSION) {
-        const decrypted = await openEnvelope(
-          await keyFor(current, purpose, "s2c"),
-          purpose,
-          "s2c",
-          current.sid,
-          seq,
-          body
-        );
-        return { status: response.status, data: decrypted };
-      }
-
-      // 会话层失败只能返回明文；重建会话后重试一次
-      if (response.ok || body?.result !== "error" || !body.failure?.code) {
-        throw new Error("缺少有效的加密响应");
-      }
-      const failure = body.failure;
-      const retryable =
-        failure &&
-        failure.retryable &&
-        ["SESSION_INVALID", "SEQ_MISMATCH", "ENVELOPE_INVALID"].includes(failure.code);
-      if (allowRetry !== false && retryable) {
-        state = null;
-        // 轨迹绑定旧会话，需重新取题；取题请求则可以使用新握手的 PoW。
-        if (purpose === "verify") return { status: response.status, data: body };
-        const fresh = await ensure();
-        if (purpose === "init") payload = { pow: fresh.pow, fp: fresh.fingerprint };
-        return post(path, payload, purpose, false);
-      }
-      return { status: response.status, data: body };
+      // 明文仅可表示传输错误。业务拒绝也必须先认证，否则 UI 无法确认判定来源。
+      if (body?.v !== PROTOCOL_VERSION) return readFailure(body, response.status, purpose, true);
+      return openEnvelope(await keyFor(current, purpose, "s2c"), purpose, current.sid, seq, body, response.status);
     }
 
     async function chainDigest(lot, challengeId, samples) {
-      const current = await ensure();
-      const keyBytes = await hkdf(current.shared, lot, "sd2/traj");
+      const current = state;
+      const keyBytes = await hkdf(current.shared, lot, "sd3/traj");
       const key = await crypto.subtle.importKey(
         "raw",
         keyBytes,
@@ -350,7 +265,7 @@
         await crypto.subtle.sign(
           "HMAC",
           key,
-          TEXT.encode(`sd2/traj|${current.sid}|${challengeId}|${lot}`)
+          TEXT.encode(`sd3/traj|${current.sid}|${challengeId}|${lot}`)
         )
       );
       for (let index = 0; index < samples.length; index++) {
@@ -364,17 +279,15 @@
     }
 
     return {
-      post,
-      chainDigest,
-      ensure,
-      get pow() {
-        return state ? state.pow : "";
+      init: handshake,
+      /** 对本轮 challenge 和 evidence.track 计算摘要，返回经验证的校验结果。 */
+      async verify(challenge, evidence) {
+        const chain = await chainDigest(challenge.lot, challenge.challenge_id, evidence.track);
+        return post("verify", { challenge_id: challenge.challenge_id, token: challenge.token, ...evidence, chain });
       },
-      get fingerprint() {
-        return state ? state.fingerprint : null;
-      },
-      get sid() {
-        return state ? state.sid : "";
+      /** 在同一会话中核销 ticket，返回授权或失败结果。 */
+      login(ticket) {
+        return post("login", { ticket });
       },
     };
   }

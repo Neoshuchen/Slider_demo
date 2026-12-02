@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
 from captcha.store import ChallengeStore
 
 
@@ -20,7 +23,7 @@ class FakeClock:
 
 def _new_challenge(store: ChallengeStore):
     return store.create(
-        ip="1.1.1.1",
+        sid="s_owner",
         answer_x=200,
         answer_y=50,
         piece_x=6,
@@ -34,8 +37,9 @@ def _new_challenge(store: ChallengeStore):
 def test_challenge_is_single_use() -> None:
     store = ChallengeStore(clock=FakeClock())
     challenge = _new_challenge(store)
-    assert store.take(challenge.challenge_id) == challenge
-    assert store.take(challenge.challenge_id) is None
+    assert store.take(challenge.challenge_id, "s_other") is None
+    assert store.take(challenge.challenge_id, "s_owner") == challenge
+    assert store.take(challenge.challenge_id, "s_owner") is None
 
 
 def test_challenge_expires() -> None:
@@ -43,7 +47,7 @@ def test_challenge_expires() -> None:
     store = ChallengeStore(clock=clock, challenge_ttl=120)
     challenge = _new_challenge(store)
     clock.advance(121)
-    assert store.take(challenge.challenge_id) is None
+    assert store.take(challenge.challenge_id, "s_owner") is None
 
 
 def test_init_rate_limit_per_ip() -> None:
@@ -94,16 +98,50 @@ def test_success_halves_failures() -> None:
     assert store.allow_init("5.5.5.5")[0] is True
 
 
-def test_ticket_single_use_and_ip_binding() -> None:
+def test_ticket_single_use_and_session_binding() -> None:
     clock = FakeClock()
     store = ChallengeStore(clock=clock)
-    ticket = store.issue_ticket("6.6.6.6")
-    assert store.use_ticket(ticket, "6.6.6.6") is True
-    assert store.use_ticket(ticket, "6.6.6.6") is False
+    ticket = store.issue_ticket("s_owner")
+    assert store.use_ticket(ticket, "s_owner") is True
+    assert store.use_ticket(ticket, "s_owner") is False
 
-    other = store.issue_ticket("6.6.6.6")
-    assert store.use_ticket(other, "7.7.7.7") is False
+    other = store.issue_ticket("s_owner")
+    assert store.use_ticket(other, "s_other") is False
+    assert store.use_ticket(other, "s_owner") is True
 
-    expiring = store.issue_ticket("6.6.6.6")
+    expiring = store.issue_ticket("s_owner")
     clock.advance(store.ticket_ttl + 1)
-    assert store.use_ticket(expiring, "6.6.6.6") is False
+    assert store.use_ticket(expiring, "s_owner") is False
+
+
+def test_concurrent_redemptions_have_one_winner() -> None:
+    """并发的同主体请求只能成功消费一次对应资源。"""
+    store = ChallengeStore(clock=FakeClock())
+    challenge = _new_challenge(store)
+    ticket = store.issue_ticket("s_owner")
+    ready = Barrier(4)
+
+    def redeem(_):
+        ready.wait()
+        return store.take(challenge.challenge_id, "s_owner") is not None, store.use_ticket(ticket, "s_owner")
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        challenge_results, ticket_results = zip(*workers.map(redeem, range(4)))
+    assert sum(challenge_results) == 1
+    assert sum(ticket_results) == 1
+
+
+def test_inactive_ip_records_expire_without_forgetting_active_bans() -> None:
+    clock = FakeClock()
+    store = ChallengeStore(clock=clock, request_limit=1)
+    assert store.request_wait("a") == 0
+    assert store.request_wait("a") > 0
+    store.allow_init("a")
+    for _ in range(store.fail_hard_limit):
+        store.record_failure("a")
+    clock.advance(store.fail_window + 1)
+    store.request_wait("b")
+    assert "a" not in store._request_hits and "a" not in store._init_hits
+    assert store.failure_wait("a") > 0
+    clock.advance(store.ban_seconds)
+    assert store.request_wait("a") == 0 and store.failure_wait("a") == 0

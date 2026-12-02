@@ -1,7 +1,7 @@
 # 滑块验证码 Demo（加密协议 + 行为校验）
 
 一个可本地运行的滑块验证码：出题、轨迹采集、加密传输、行为评分与频控全部自带实现。
-传输层使用自建的 ECDH + AES-GCM 信封协议，不复用任何第三方验证码的参数或算法。
+当前使用协议 v3。浏览器与服务端共用公开协议表，业务后台凭本轮一次性票据授权演示登录。
 
 ## 运行
 
@@ -10,7 +10,7 @@
 ```bash
 conda create -n slider_demo python=3.13 -y
 conda run -n slider_demo python -m pip install -r requirements.txt
-conda run -n slider_demo python -m uvicorn app:app --host 127.0.0.1 --port 8010
+conda run -n slider_demo python -m uvicorn app:app --host 127.0.0.1 --port 8010 --no-proxy-headers
 ```
 
 打开 <http://127.0.0.1:8010/>。
@@ -20,119 +20,74 @@ conda run -n slider_demo python -m uvicorn app:app --host 127.0.0.1 --port 8010
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `CAPTCHA_SECRET` | 随机生成 | token 签名密钥。不设置时每次重启都会更换 |
-| `DEMO_SHOW_SCORE` | `1` | 是否回传评分详情。**生产必须设为 0** |
+| `DEMO_SHOW_SCORE` | `0` | 本地教学时可设为 `1` 查看评分，答案坐标及偏差始终只留在服务端 |
 | `DEMO_ALLOW_UNTRUSTED` | `0` | 是否放行合成事件（`isTrusted=false`）。**仅供自动化 UI 测试临时开启** |
 
 测试：
 
 ```bash
 conda run -n slider_demo python -m pytest -q
+node --test tests/test_protocol.cjs
 ```
 
-当前 **80 项全部通过**。
+Python 测试覆盖协议、服务端判定、限流和凭据消费。Node 内置测试运行器检查页面实际使用的响应校验器。
 
-## 协议流程
+## 设计与参考
 
-```
-1. POST /api/captcha/handshake        明文，要求浏览器同源请求头
-   → {sid, 服务端公钥, PoW 种子与难度, ttl}
-   客户端生成临时 P-256 密钥对，ECDH 协商出共享密钥（不直接当 AES 密钥用）
+极验演示页可以选择滑动拼图，并提供独立的登录操作。其 Web SDK 分别通知验证成功与组件错误。业务后台取得客户端验证输出后，使用服务端密钥签名并提交二次校验；请求状态和校验结果各有独立含义。[演示页](https://gt4.geetest.com/) · [Web API](https://docs.geetest.com/gt4/apirefer/api/web) · [服务端部署](https://docs.geetest.com/gt4/deploy/server/)
 
-2. POST /api/captcha/init             加密信封（含 PoW 结果 + 设备指纹）
-   → result=ok + challenge（背景图、滑块图、几何信息、一次性 lot、签名 token）
+本项目用本地挑战和一次性登录票据实现这一职责划分。一次操作有三个服务端条件：出题必须消耗新工作量证明，校验必须消费签发给当前会话的挑战，登录必须核销同一会话的有效票据。评分算法和协议均由本项目维护。
 
-3. POST /api/captcha/verify           加密信封（轨迹 + 链式摘要 + 可信标记 + 拖前活动）
-   → result=ok + ticket；被拒时 result=fail + failure
+## v3 接口契约
 
-4. POST /api/demo/login               加密信封（ticket）
-   → result=ok + grant；凭据一次性
-```
+运行后可从 [OpenAPI 描述](http://127.0.0.1:8010/openapi.json) 查看每条路由的必填请求字段、响应信封和 HTTP 错误结构。下表列出密文内的业务含义。
 
-### 信封格式（协议 v2）
+三个加密接口共用公开头 `v, op, sid, seq, ts, iv`，再加下表指定的**唯一密文字段**。其中 `op` 为用途，`ts` 为 Unix 秒，`iv` 为 12 字节随机数，二进制字段使用无填充 Base64URL。初次握手通过 HTTPS 建立信任，本机回环地址可通过 HTTP 开发。
 
-```json
-{"v": 2, "op": "verify", "sid": "s_xxx", "seq": 3, "ts": 1780000000, "iv": "…", "ct": "…"}
-```
+| POST 路由 | 请求字段及承载内容 | 成功响应 | 填充粒度 |
+|---|---|---|---|
+| `/api/captcha/handshake` | 明文 `v=3, pub, ts, nonce`，其中 `pub` 为 65 字节 P-256 公钥，`nonce` 为 16 字节随机数 | 明文 `result=ok, v, sid, pub, nonce, pow:{seed,bits}, ts, ttl`，须回显本次 nonce | — |
+| `/api/captcha/init` | `op=init`，`challenge_request` 加密 `{pow,fp}` | `challenge_reply` 加密 `{result:"ok",challenge}` | 1024 字节 |
+| `/api/captcha/verify` | `op=verify`，`attempt` 加密 `{challenge_id,token,track,x_end,chain,trusted,pre}` | `decision` 加密 `{result:"ok",verified:true,ticket}` | 2048 字节 |
+| `/api/demo/login` | `op=login`，`credential` 加密 `{ticket}`，取上一阶段的 `ticket.value` | `authorization` 加密 `{result:"ok",grant:{subject,message}}` | 512 字节 |
 
-- `op` 标明用途（`init`、`verify`、`login`），请求和响应均与目标接口核对。服务端仍接受省略此字段的旧 v2 请求。
-- **密钥按接口区分**：`HKDF(shared, salt=sid, info="sd2/{用途}/{方向}")`，
-  `init` / `verify` / `login` 各一把，请求与响应方向再分开；
-  同一会话里 init 的密文换到 verify 接口解不开；
-- AAD：`sd2|{用途}|{方向}|{sid}|{seq}`，密文不能跨接口、跨方向、跨会话、跨序号顶替；
-- 序号严格递增（每个会话从 1 开始），解密成功后才推进，天然防重放；
-- 时间戳偏差超过 120 秒直接拒绝；
-- **填充粒度按接口区分**：init 1024 / verify 2048 / login 512，服务端解密后还会校验
-  明文长度是否落在该接口的粒度上；
-- 握手使用明文。业务结果使用加密信封；无法建立会话或打开信封时返回明文传输错误。
+- `fp` 包含 `ua,lang,tz,sw,sh,dpr,hc,mt,gl,ch`。UA 与主语言和请求头核对，其他字段检查类型、范围或格式。
+- `challenge` 包含 `challenge_id,token,lot,bg,piece,image_w,image_h,piece_w,piece_h,piece_x,piece_y,max_offset,expires_in`。两张图片是 PNG data URL，坐标单位为原图像素。答案数值保存在服务端。
+- `track` 是最多 2000 个 `{x,y,t}` 采样点，位移相对按下时的起点，时间单位为毫秒。`pre` 包含指针类型 `pointer` 与拖动前移动次数 `moves`。`x_end` 为拼图末端位置（拼图左边缘的绝对横坐标）。服务端从采样时间得出耗时。
+- `ticket` 包含非空 `value`、`scope:"demo.login"` 和正整数秒 `expires_in`。公布的挑战和票据有效期取配置值与会话剩余寿命中的较小值。
 
-### 反自动化信号
+### 密文的生成和验收
 
-| 信号 | 实现 | 作用 |
+1. 浏览器与服务端每轮各生成一对临时 P-256 密钥，通过 ECDH 生成共享密钥。HKDF-SHA256 使用会话 ID 作为盐，`sd3/{op}/{direction}` 作为 info，派生 32 字节 AES 密钥。三个接口共六个收发方向密钥。
+2. 紧凑 UTF-8 JSON 使用保留字符串字段 `_p` 填充到接口粒度。浏览器用 AES-256-GCM 加密，请求方向为 `c2s`，响应方向为 `s2c`，认证标签 16 字节。
+3. 双方独立计算认证数据 `sd3|POST|{路由路径}|{方向}|{sid}|{seq}|{ts}|{status}`。请求的 `status` 固定为 `0`，响应使用实际 HTTP 状态。接收方核对字段、会话、时间窗口、GCM 标签与填充粒度，再解释业务数据。
+4. 同一会话的请求序号从 1 开始，服务端在会话锁内验证并推进。工作量证明仅可成功使用一次，刷新会重新握手。轨迹摘要使用独立的 `sd3/traj` 派生用途，绑定会话、挑战、批次和有序采样。
+5. v3 是配套升级。保持四条 URL，旧 v2 信封由接口拒绝；部署时同步更新 Python 服务和静态资源，已打开的页面刷新并重新取题。
+
+### 调用方如何消费结果
+
+| 情况 | 必须成立的条件 | 页面动作 |
 |---|---|---|
-| Fetch Metadata | `Sec-Fetch-Site/Mode/Dest` + `Origin` 同源校验 | 挡住直接拿 HTTP 客户端打接口 |
-| UA 黑名单 | 拒绝 curl / requests / httpx / okhttp 等标识 | 低成本脚本第一道门槛 |
-| 工作量证明 | 握手下发种子，客户端需找到 12 bit 前导零的 nonce | 每次会话都要付出计算成本，可临时调高难度 |
-| 设备指纹 | UA、语言、时区、屏幕、DPR、CPU 核数、触摸点数、WebGL 渲染器、Canvas 哈希 | 与请求头交叉核对，纳入会话绑定 |
-| 事件可信度 | 采集 `event.isTrusted`，合成事件直接拒绝 | 拦住页面内注入的伪造交互 |
-| 拖前活动 | 记录拖动前的指针移动次数与设备类型 | 脚本通常“瞬移即拖”，鼠标用户会有接近轨迹 |
-| 轨迹链式摘要 | 以 `HKDF(shared, salt=lot, info="sd2/traj")` 为密钥逐点链式 HMAC | 轨迹与会话、挑战、lot 绑定，改任意一点即失效 |
+| 取题 | HTTP 200、`challenge_reply` 认证通过、两张图片和几何字段完整 | 展开当前轮次的题目 |
+| 校验通过 | HTTP 200、`decision` 认证通过、`verified=true` 且含有效登录票据 | 启用一次登录操作 |
+| 业务放行 | HTTP 200、`authorization` 认证通过、`grant.subject="demo"` 且存在消息 | 显示演示登录成功 |
+| 业务拒绝 | 认证响应中 `result=fail`；verify 还要求 `verified=false` | 按服务端的 `failure.action` 处理 |
+| 无法建立会话、打开信封或请求被入口限流 | 非 200 明文 `result=error`，错误码、状态和动作符合契约 | 提示未完成或进入冷却 |
+| 超时、字段矛盾、无授权对象、认证失败 | 无可用业务结论 | 保持登录禁用，需要时重新取题 |
 
-这些检查挡不住“把整页 JS 跑在无头浏览器里”的攻击者——那种情况下密钥和指纹都在对方手里。
-它们的作用是把「抓包重放 / 直接 HTTP / 脚本注入」这几类低成本攻击的成本抬到需要完整逆向客户端协议，
-与极验 4 的防护层级大致相当（约为其 2/3 的工程投入：**没有** WASM 虚拟机混淆、多轮风险引擎和图片旋转抗识图）。
+正常登录流程中，前端只消费本轮会话的响应。关闭或换题后迟到的回调均无权覆盖新一轮状态。题目和票据到期后界面会提示重新验证，用户提交时也会核对截止时间。登录票据提交后即从页面移除。
 
-## 接口与响应结构
-
-| 方法 | 路径 | 成功 | 失败 |
-|---|---|---|---|
-| POST | `/api/captcha/handshake` | `result=ok` + 会话参数（明文） | `result=error` + `failure`（明文） |
-| POST | `/api/captcha/init` | `result=ok` + `challenge`（加密） | `result=fail` + `failure`（加密） |
-| POST | `/api/captcha/verify` | `result=ok` + `ticket`（加密） | `result=fail` + `failure`（加密） |
-| POST | `/api/demo/login` | `result=ok` + `grant`（加密） | `result=fail` + `failure`（加密） |
-
-成功与失败**结构不同**，不共用同一组字段：
+校验拒绝的解密示例：
 
 ```json
-// verify 通过
-{"result":"ok","verified":true,"ticket":{"value":"t_…","expires_in":300,"scope":"demo.login"},"detail":{…}}
-
-// verify 被拒
-{"result":"fail","verified":false,"failure":{"code":"POSITION_MISMATCH","message":"拼图位置不正确",
- "stage":"geometry","retryable":true,"remaining_attempts":2},"detail":{…}}
-
-// 传输层失败（无法解密，只能明文返回）
-{"result":"error","failure":{"code":"SESSION_INVALID","message":"会话无效或已过期",
- "stage":"transport","retryable":true}}
+{"result":"fail","verified":false,"failure":{"code":"ATTEMPT_REJECTED","stage":"verification","action":"new_challenge","message":"验证未通过，请重新尝试"}}
 ```
 
-校验通过须同时满足 HTTP 200、解密成功、`result=ok`、`verified=true` 且有非空票据。业务拒绝返回 `verified=false` 与原因；传输错误没有 `verified`，表示客户端未取得校验结论。
-
-`failure.stage` 取值：`transport` / `rate_limit` / `payload` / `challenge` / `integrity` /
-`trust` / `geometry` / `behavior` / `credential`。`retryable` 表示「换新题再试」是否有意义；
-`remaining_attempts` 与 `retry_after` 只在对应场景出现。
-
-错误码：
-
-| code | HTTP | stage | 含义 |
-|---|---|---|---|
-| `ENV_REJECTED` | 400 | transport | 请求头 / 指纹不符合浏览器特征 |
-| `SESSION_INVALID` | 401 | transport | 会话不存在、IP 不符或已过期 |
-| `SEQ_MISMATCH` | 409 | transport | 序号不匹配（重放或乱序） |
-| `ENVELOPE_INVALID` | 400 | transport | 信封无法解密（含跨接口复用） |
-| `INVALID_ENVELOPE` | 422 | transport | 信封外层结构不合法 |
-| `POW_INVALID` | 400 | challenge | 工作量证明无效 |
-| `INVALID_PAYLOAD` | 400 | payload | 加密载荷结构不合法 |
-| `INVALID_TOKEN` | 400 | challenge | token 被篡改或与挑战不匹配 |
-| `CHALLENGE_EXPIRED` | 410 | challenge | 超过 120 秒 |
-| `CHALLENGE_CONSUMED` | 409 | challenge | 挑战已被使用 |
-| `INTEGRITY_FAILED` | 400 | integrity | 轨迹链式摘要不匹配 |
-| `UNTRUSTED_EVENT` | 400 | trust | 交互事件不可信（合成事件） |
-| `POSITION_MISMATCH` | 400 | geometry | 终点超出 ±4px 容差 |
-| `BEHAVIOR_REJECTED` | 400 | behavior | 坐标正确但轨迹不像人 |
-| `TOO_MANY_ATTEMPTS` | 429 | rate_limit | 冷却或封禁中 |
-| `INVALID_TICKET` | 403 | credential | 凭据无效、过期、已消费或 IP 不符 |
+`new_challenge` 表示重新发起一轮，`wait` 表示等待指定的正整数秒数 `retry_after`（HTTP 429 同时设置 `Retry-After`），`stop` 表示停止自动重试。默认响应统一处理位置、行为、来源标记和证据一致性拒绝。显式打开本地教学调试时可查看白名单内的评分和原因。接口密文字段、请求长度上限、错误码对应的 HTTP 状态、阶段与动作集中在 [v3 公开协议表](static/protocol-v3.json)。
 
 ## 轨迹评分
+
+服务端先核对轨迹的零起点和时间顺序，用拼图初始位置加末点水平位移计算终点，并核对上报终点和缺口位置。服务端还用出题时的单调时钟核对拖动耗时，允许浏览器计时取整误差。
 
 硬性拒绝（直接 0 分）：采样点 < 8、耗时 < 250ms、水平位移 ≤ 0、
 采样间隔抖动 < 0.04 且垂直抖动 < 0.2。
@@ -153,20 +108,25 @@ conda run -n slider_demo python -m pytest -q
 
 | 规则 | 处置 |
 |---|---|
-| 10 分钟内失败 3 次 | 取新题冷却 5 秒 |
+| 10 分钟内失败 3 次 | 取题与校验冷却 5 秒 |
 | 10 分钟内失败 5 次 | 封禁 30 分钟 |
 | 60 秒内取题超过 20 次 | 429 |
 | 60 秒内握手超过 30 次 | 429 |
-| 同一挑战校验两次 | 409 |
+| 60 秒内单 IP 的四类 API 请求超过 120 次（含格式错误） | 在解析请求体前返回 429 |
+| 单接口请求体超限（含分块请求） | 413，请求不进入加密业务处理 |
+| 同一挑战再次使用或属于其他会话 | 409；他人的挑战仍由其所有者使用 |
 | 验证通过 | 失败计数减半 |
 
 ## 目录结构
 
 ```
 app.py                  握手、加密接口、校验流程
+captcha/protocol.py     严格的请求模型与成功响应字段白名单
+static/protocol-v3.json 共享的路由、认证参数与错误处置
+static/protocol.js      浏览器响应契约校验
 captcha/crypto.py       ECDH/HKDF/AES-GCM 信封、PoW、链式摘要
 captcha/session.py      加密会话、序号、IP 绑定、握手限频
-captcha/guards.py       请求头校验、设备指纹规范化
+captcha/guards.py       同源请求与设备环境字段检查
 captcha/image.py        背景生成、拼图缺口、滑块图
 captcha/token.py        token 签名与校验
 captcha/store.py        挑战、失败计数、凭据的进程内存储
@@ -175,12 +135,12 @@ static/transport.js     前端加密传输、PoW、指纹、轨迹摘要
 static/captcha.js       面板状态机、轨迹采集、提交
 static/index.html       页面结构
 static/style.css        面板样式
-tests/                  80 项测试（含加密客户端）
+tests/                  单元与接口测试（含加密客户端）
 ```
 
 ## 界面
 
-图片窗口 302×201；拼图块 60×72（56×56 正方体 + 12px 顶部凸起 + 2px 描边余量），
+图片窗口 302×201；拼图块 60×72（56×56 正方体 + 12px 凸起 + 2px 描边余量），
 与缺口同高停在左侧。缺口是原图的「抠图」结果：该区域压暗 50%、轻微去饱和，
 保留原有纹理并叠一圈内阴影，滑块拖回去才有拼合感，而不是盖一块灰色。
 背景为程序生成的抽象图（斜向渐变 + 半透明几何色块 + 光斑 + 颗粒 + 暗角），无外部素材。
@@ -189,14 +149,7 @@ tests/                  80 项测试（含加密客户端）
 
 ## 生产前必须处理
 
-1. **HTTPS**：握手公钥目前依赖 TLS 保证来源可信；纯 HTTP 下中间人可以替换公钥。
-   更高强度可加长期签名密钥，由前端固定公钥指纹。
-2. **共享存储**：会话、挑战、失败计数都是进程内字典，多 worker 需换 Redis；
-   `take()` 的原子性与序号推进要在同一个原子操作里完成。
-3. **可信 IP**：反向代理后要读可信的 `X-Forwarded-For`，否则频控可被绕过。
-4. **关闭调试**：`DEMO_SHOW_SCORE=0`，并确保 `DEMO_ALLOW_UNTRUSTED` 未开启。
-5. **风险信号可伪造**：指纹与 `isTrusted` 在“运行了整页 JS”的对手面前都可伪造，
-   它们提高的是成本，不是证明。需要更强强度时再上 WASM/虚拟机混淆与多轮风险评分。
-6. **抗识图**：缺口轮廓固定、无旋转缩放，模板匹配仍可解出位置；建议随机轮廓 + 旋转 + 缩放，
-   并同步记录补偿量保证可解。
-7. **无障碍**：滑块不支持键盘（键盘轨迹也会被判成机器），需要点选/语音等备用验证。
+1. **传输与代理**。公网服务使用 HTTPS。反代部署时只信任已知代理对协议与客户端 IP 的转发，以便同源检查和 IP 额度准确工作。
+2. **部署范围**。当前状态和额度属于单进程。多 worker 或多实例需要共享会话、挑战、票据和频控记录，并保留原子消费语义。分布式流量和连接层压力还需要入口流控。
+3. **效果评估**。每题共用随机遮罩生成拼图与缺口，凸起位置、凹槽位置及朝向会变化。协议与回归测试可验证重放、越权、错误响应和限流处置；识图抵抗力、真人首轮通过率和误拒率需要单独用有标签的样本评估。
+4. **业务接入**。演示登录固定主体为 demo。真实登录、领券等业务应在核销时绑定实际业务主体、操作与目标资源，分别制定失败策略。滑块仅支持指针输入，面向公众使用还需提供无障碍替代验证。

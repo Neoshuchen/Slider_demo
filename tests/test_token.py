@@ -44,7 +44,7 @@ def test_wrong_secret_rejected() -> None:
         token.verify(signed, b"another-secret")
 
 
-@pytest.mark.parametrize("bad", ["", "no-dot", "a.b", "not base64.also%not", "W10.eA"])
+@pytest.mark.parametrize("bad", ["", "no-dot", "a.b", "非ASCII.eA", "not base64.also%not", "W10.eA"])
 def test_malformed_rejected(bad: str) -> None:
     with pytest.raises(token.TokenError):
         token.verify(bad, SECRET)

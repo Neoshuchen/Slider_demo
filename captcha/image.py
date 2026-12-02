@@ -145,8 +145,8 @@ def _make_background(rng: random.Random) -> Image.Image:
     return base
 
 
-def _jigsaw_mask() -> Image.Image:
-    """生成拼图块形状：圆角正方形主体 + 顶部凸起 + 右侧凹槽。
+def _jigsaw_mask(rng: random.Random) -> Image.Image:
+    """为本题生成随机凸起与凹槽，拼图块和缺口共用这张遮罩。
 
     先在 4 倍尺寸下绘制再缩小，边缘更平滑；四周留 2px 空白，
     便于描边绘制而不被画布裁掉。
@@ -167,11 +167,15 @@ def _jigsaw_mask() -> Image.Image:
         fill=255,
     )
     # 顶部凸起
-    center_x = pad + body // 2
+    center_x = pad + rng.randint(body // 3, 2 * body // 3)
     draw.ellipse([center_x - tab, pad, center_x + tab, pad + 2 * tab], fill=255)
     # 右侧凹槽：以主体右边缘为圆心挖掉一个半圆
-    center_y = pad + tab + body // 2
-    draw.ellipse([pad + body - tab, center_y - tab, pad + body + tab, center_y + tab], fill=0)
+    center_y = pad + tab + rng.randint(body // 3, 2 * body // 3)
+    notch = rng.randint(tab // 2, tab)
+    edge_x = rng.choice((pad, pad + body))
+    draw.ellipse([edge_x - notch, center_y - notch, edge_x + notch, center_y + notch], fill=0)
+    if rng.getrandbits(1):
+        mask = ImageOps.flip(mask)
 
     return mask.resize((PIECE_W, PIECE_H), Image.LANCZOS)
 
@@ -264,9 +268,9 @@ def render_challenge(rng: random.Random | None = None) -> ChallengeImage:
     :param rng: 随机数发生器，测试时可注入固定种子。
     :return: 带缺口剪影的背景图、磨砂滑块图以及服务端坐标。
     """
-    rng = rng or random.Random()
+    rng = rng or random.SystemRandom()
     background = _make_background(rng)
-    mask = _jigsaw_mask()
+    mask = _jigsaw_mask(rng)
 
     answer_x = rng.randint(TAB_MIN_X, IMAGE_W - PIECE_W - GAP_MARGIN)
     answer_y = rng.randint(8, IMAGE_H - PIECE_H - 8)

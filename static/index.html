@@ -16,7 +16,7 @@
 
   <main class="card">
     <h1 class="card-title">滑块验证码</h1>
-    <p class="card-sub">握手协商密钥后，题目、轨迹与结果全部以加密信封传输；缺口位置只保存在服务端。</p>
+    <p class="card-sub">完成拼图后可使用一次性票据体验登录。</p>
 
     <div class="login-form">
       <label class="field">
@@ -84,11 +84,12 @@
   </main>
 
   <section class="debug">
-    <h2 class="debug-title">服务端返回的校验详情 <em>（演示环境开启，生产环境应关闭）</em></h2>
+    <h2 class="debug-title">最近一次校验 <em>（评分详情默认关闭）</em></h2>
     <pre class="debug-body" id="debugBody">尚未发起验证</pre>
   </section>
 </div>
-<script src="/static/transport.js?v=4"></script>
-<script src="/static/captcha.js?v=4"></script>
+<script src="/static/protocol.js?v=3"></script>
+<script src="/static/transport.js?v=protocol3"></script>
+<script src="/static/captcha.js?v=protocol3"></script>
 </body>
 </html>

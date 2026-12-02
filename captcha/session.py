@@ -1,12 +1,13 @@
 """加密会话存储。
 
-握手成功后保存协商密钥、序号、工作量证明种子与指纹摘要。后续每个请求都要求：
+握手成功后保存协商密钥、序号与一次性工作量证明种子。后续每个请求都要求：
 会话存在且未过期、来源 IP 一致、序号严格递增；解密成功后才推进序号，
 保证一个信封只能使用一次。
 """
 
 from __future__ import annotations
 
+import math
 import os
 import secrets
 import threading
@@ -26,10 +27,11 @@ HANDSHAKE_LIMIT = 30
 class SessionError(ValueError):
     """会话无效、序号不匹配或信封无法解密。"""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, retry_after: int | None = None) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+        self.retry_after = retry_after
 
 
 class Session:
@@ -40,7 +42,7 @@ class Session:
     """
 
     __slots__ = (
-        "sid", "ip", "shared", "fp_hash",
+        "sid", "ip", "shared", "server_public", "lock",
         "next_seq", "expires_at", "pow_seed", "pow_bits", "created_at",
     )
 
@@ -50,6 +52,7 @@ class Session:
         sid: str,
         ip: str,
         shared: bytes,
+        server_public: bytes,
         pow_seed: bytes,
         pow_bits: int,
         expires_at: float,
@@ -58,7 +61,8 @@ class Session:
         self.sid = sid
         self.ip = ip
         self.shared = shared
-        self.fp_hash = ""
+        self.server_public = server_public
+        self.lock = threading.Lock()
         self.next_seq = 1
         self.expires_at = expires_at
         self.pow_seed = pow_seed
@@ -78,6 +82,8 @@ class SessionStore:
         handshake_limit: int = HANDSHAKE_LIMIT,
         handshake_window: int = HANDSHAKE_WINDOW,
     ) -> None:
+        if not 1 <= pow_bits <= 16:
+            raise ValueError("浏览器协议支持 1 到 16 位 PoW")
         self._clock = clock
         self.ttl = ttl
         self.pow_bits = pow_bits
@@ -87,8 +93,6 @@ class SessionStore:
         self._lock = threading.Lock()
         self._sessions: dict[str, Session] = {}
         self._handshakes: dict[str, list[float]] = {}
-        self._server_key = crypto.generate_keypair()
-        self.server_public = crypto.export_public(self._server_key)
 
     def create(self, ip: str, peer_public_raw: bytes) -> Session:
         """完成一次握手：校验公钥、限频、协商密钥并登记会话。"""
@@ -98,22 +102,25 @@ class SessionStore:
             hits = self._handshakes.setdefault(ip, [])
             hits[:] = [stamp for stamp in hits if now - stamp <= self.handshake_window]
             if len(hits) >= self.handshake_limit:
-                raise SessionError("TOO_MANY_HANDSHAKE", "握手请求过于频繁")
-            peer = crypto.load_public(peer_public_raw)
-            shared = self._server_key.exchange(ec.ECDH(), peer)
-
-            sid = "s_" + secrets.token_urlsafe(18)
-            session = Session(
-                sid=sid,
-                ip=ip,
-                shared=shared,
-                pow_seed=os.urandom(16),
-                pow_bits=self.pow_bits,
-                expires_at=now + self.ttl,
-                created_at=now,
-            )
-            self._sessions[sid] = session
+                wait = max(1, math.ceil(self.handshake_window - (now - hits[0])))
+                raise SessionError("TOO_MANY_HANDSHAKE", "握手请求过于频繁", wait)
             hits.append(now)
+        # 先预留握手额度，再在全局锁外生成临时密钥，其他会话可继续收发。
+        peer = crypto.load_public(peer_public_raw)
+        private = crypto.generate_keypair()
+        sid = "s_" + secrets.token_urlsafe(18)
+        session = Session(
+            sid=sid,
+            ip=ip,
+            shared=private.exchange(ec.ECDH(), peer),
+            server_public=crypto.export_public(private),
+            pow_seed=os.urandom(16),
+            pow_bits=self.pow_bits,
+            expires_at=now + self.ttl,
+            created_at=now,
+        )
+        with self._lock:
+            self._sessions[sid] = session
             self._enforce_capacity(ip)
             return session
 
@@ -127,10 +134,13 @@ class SessionStore:
         if not isinstance(sid, str) or not isinstance(seq, int):
             raise SessionError("SESSION_INVALID", "会话无效")
 
-        now = self._clock()
         with self._lock:
             session = self._sessions.get(sid)
-            if session is None or session.expires_at <= now or session.ip != ip:
+        if session is None or session.ip != ip:
+            raise SessionError("SESSION_INVALID", "会话无效或已过期")
+        # 序号检查和推进在同一把会话锁内，其他用户不必等待本次解密。
+        with session.lock:
+            if session.expires_at <= self._clock():
                 raise SessionError("SESSION_INVALID", "会话无效或已过期")
             if seq != session.next_seq:
                 raise SessionError("SEQ_MISMATCH", "请求序号不匹配")
@@ -151,9 +161,9 @@ class SessionStore:
             return session, payload
 
     def seal_response(
-        self, session: Session, seq: int, payload: dict, *, purpose: str
+        self, session: Session, seq: int, payload: dict, *, purpose: str, status: int
     ) -> dict:
-        """把响应封装成服务端方向的信封（密钥同样按接口用途派生）。"""
+        """为 session 的第 seq 次请求加密 payload，返回认证 purpose 和 HTTP status 的响应。"""
         return crypto.seal(
             crypto.derive_purpose_key(session.shared, session.sid, purpose, "s2c"),
             purpose=purpose,
@@ -161,15 +171,20 @@ class SessionStore:
             sid=session.sid,
             seq=seq,
             payload=payload,
+            status=status,
         )
 
-    def check_pow(self, session: Session, nonce: bytes) -> bool:
-        """校验工作量证明；nonce 与会话内种子绑定。"""
-        return crypto.verify_pow(session.pow_seed, nonce, session.pow_bits)
+    def consume_pow(self, session: Session, nonce: bytes) -> bool:
+        """校验 session 的工作量证明 nonce，返回成功时原子消费本轮出题资格。"""
+        with session.lock:
+            if not session.pow_seed or not crypto.verify_pow(session.pow_seed, nonce, session.pow_bits):
+                return False
+            session.pow_seed = b""
+            return True
 
-    def bind_fingerprint(self, session: Session, fp_hash: str) -> None:
-        """把设备指纹摘要绑定到会话。"""
-        session.fp_hash = fp_hash
+    def expires_in(self, session: Session, ttl: int) -> int:
+        """返回 ttl 与 session 剩余有效期中较短的整秒数，已过期返回零。"""
+        return max(0, min(ttl, int(session.expires_at - self._clock())))
 
     def _enforce_capacity(self, ip: str) -> None:
         # 单 IP 与全局都设上限，避免握手接口被用来打爆内存

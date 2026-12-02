@@ -14,7 +14,7 @@ class FakeRequest:
 
     def __init__(self, headers: dict | None = None, netloc: str = "testserver") -> None:
         self.headers = headers or {}
-        self.url = SimpleNamespace(netloc=netloc)
+        self.url = SimpleNamespace(scheme="http", netloc=netloc)
 
 
 BASE_HEADERS = {
@@ -51,6 +51,7 @@ def test_browser_headers_accepted() -> None:
         ("sec-fetch-mode", "navigate"),
         ("sec-fetch-dest", "document"),
         ("origin", "http://other.test"),
+        ("origin", "https://testserver"),
         ("user-agent", "python-requests/2.31"),
         ("accept-language", ""),
     ],
@@ -62,11 +63,9 @@ def test_incomplete_browser_headers_rejected(field: str, value: str) -> None:
         guards.check_headers(FakeRequest(headers))
 
 
-def test_fingerprint_hash_is_stable() -> None:
-    first = guards.normalize_fingerprint(dict(BASE_FINGERPRINT), FakeRequest(BASE_HEADERS))
-    second = guards.normalize_fingerprint(dict(BASE_FINGERPRINT), FakeRequest(BASE_HEADERS))
-    assert first == second
-    assert len(first) == 64
+def test_complete_fingerprint_accepted_independently_of_key_order() -> None:
+    """环境数据仅用于本次出题检查，无需存储设备标识。"""
+    guards.check_fingerprint(dict(reversed(BASE_FINGERPRINT.items())), FakeRequest(BASE_HEADERS))
 
 
 @pytest.mark.parametrize(
@@ -88,4 +87,4 @@ def test_invalid_fingerprint_fields_rejected(field: str, value) -> None:
     fingerprint = dict(BASE_FINGERPRINT)
     fingerprint[field] = value
     with pytest.raises(guards.GuardError):
-        guards.normalize_fingerprint(fingerprint, FakeRequest(BASE_HEADERS))
+        guards.check_fingerprint(fingerprint, FakeRequest(BASE_HEADERS))

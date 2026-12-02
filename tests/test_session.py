@@ -1,4 +1,4 @@
-"""加密会话的单元测试（协议 v2）。"""
+"""加密会话的单元测试（协议 v3）。"""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ def _pair(store: SessionStore):
     """新建客户端密钥并完成一次握手，返回会话与共享密钥。"""
     client_key = crypto.generate_keypair()
     session = store.create("1.1.1.1", crypto.export_public(client_key))
-    shared = client_key.exchange(ec.ECDH(), crypto.load_public(store.server_public))
+    shared = client_key.exchange(ec.ECDH(), crypto.load_public(session.server_public))
     return session, shared
 
 
@@ -45,6 +45,8 @@ def test_handshake_derives_identical_shared_secret() -> None:
     store = SessionStore(clock=FakeClock())
     session, shared = _pair(store)
     assert shared == session.shared
+    second, _ = _pair(store)
+    assert second.server_public != session.server_public
 
 
 def test_envelope_must_follow_sequence() -> None:
@@ -104,20 +106,21 @@ def test_pow_bound_to_session() -> None:
     store = SessionStore(clock=FakeClock(), pow_bits=8)
     session = store.create("3.3.3.3", crypto.export_public(crypto.generate_keypair()))
     nonce = crypto.solve_pow(session.pow_seed, session.pow_bits)
-    assert store.check_pow(session, nonce)
-    assert not store.check_pow(session, b"\x00\x00")
+    assert store.consume_pow(session, nonce)
+    assert not store.consume_pow(session, nonce)
+    assert not store.consume_pow(session, b"\x00\x00")
 
 
 def test_response_uses_direction_specific_key() -> None:
     store = SessionStore(clock=FakeClock())
     session, shared = _pair(store)
 
-    response = store.seal_response(session, 1, {"ok": True}, purpose="verify")
+    response = store.seal_response(session, 1, {"ok": True}, purpose="verify", status=200)
     opened = crypto.open_envelope(
         crypto.derive_purpose_key(shared, session.sid, "verify", "s2c"),
         response,
         purpose="verify",
-        direction="s2c",
+        direction="s2c", status=200,
         sid=session.sid,
         seq=1,
     )
@@ -129,7 +132,7 @@ def test_response_uses_direction_specific_key() -> None:
             crypto.derive_purpose_key(shared, session.sid, "init", "s2c"),
             response,
             purpose="init",
-            direction="s2c",
+            direction="s2c", status=200,
             sid=session.sid,
             seq=1,
         )

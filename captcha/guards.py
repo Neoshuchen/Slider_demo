@@ -1,16 +1,8 @@
-"""请求来源校验与设备指纹规范化。
-
-这些检查挡不住刻意伪造的脚本，但能让「直接拿 HTTP 客户端打接口」失效，
-并把浏览器的真实环境信息纳入判定与审计。所有字段都会与请求头交叉核对，
-单独伪造指纹而不改请求头同样通不过。
-"""
+"""校验同源请求特征与环境字段。UA 和语言与请求头核对，其余字段检查格式和范围。"""
 
 from __future__ import annotations
 
-import hashlib
-import json
 import re
-from urllib.parse import urlsplit
 
 # 常见非浏览器客户端标识；命中即拒绝
 UA_BLOCKLIST = (
@@ -41,12 +33,6 @@ class GuardError(ValueError):
         self.message = message
 
 
-def _netloc(url: str) -> str:
-    """取 URL 的 host:port，用于同源比较。"""
-    parts = urlsplit(url)
-    return parts.netloc.lower()
-
-
 def check_headers(request) -> None:
     """校验 Fetch Metadata、Origin、UA 与语言头。
 
@@ -61,13 +47,13 @@ def check_headers(request) -> None:
     language = headers.get("accept-language", "")
 
     # 同源 fetch 一定带这组头；命令行客户端通常完全缺失
-    if site not in ("same-origin", "same-site"):
+    if site != "same-origin":
         raise GuardError("ENV_REJECTED", "请求来源不符合浏览器特征")
     if mode not in ("cors", "same-origin"):
         raise GuardError("ENV_REJECTED", "请求模式不符合浏览器特征")
     if dest != "empty":
         raise GuardError("ENV_REJECTED", "请求目标不符合浏览器特征")
-    if not origin or _netloc(origin) != request.url.netloc:
+    if origin.lower() != f"{request.url.scheme}://{request.url.netloc}".lower():
         raise GuardError("ENV_REJECTED", "请求来源与站点不匹配")
     if not user_agent or any(token in user_agent.lower() for token in UA_BLOCKLIST):
         raise GuardError("ENV_REJECTED", "客户端标识被拒绝")
@@ -75,53 +61,52 @@ def check_headers(request) -> None:
         raise GuardError("ENV_REJECTED", "缺少语言信息")
 
 
-def normalize_fingerprint(fingerprint: dict, request) -> str:
-    """校验指纹字段并与请求头交叉核对，返回规范化 SHA-256 摘要。
+def check_fingerprint(fingerprint: dict, request) -> None:
+    """校验 fingerprint 的协议字段及与 request 的一致性，通过时返回 None。
 
     :raises GuardError: 字段缺失、取值越界或与请求头不一致。
     """
-    if not isinstance(fingerprint, dict):
+    if not isinstance(fingerprint, dict) or set(fingerprint) != {
+        "ua", "lang", "tz", "sw", "sh", "dpr", "hc", "mt", "gl", "ch",
+    }:
         raise GuardError("ENV_REJECTED", "设备指纹格式错误")
 
+    if any(not isinstance(fingerprint[key], str) for key in ("ua", "lang", "tz", "gl", "ch")):
+        raise GuardError("ENV_REJECTED", "环境字段类型错误")
     user_agent = request.headers.get("user-agent", "")
     if fingerprint.get("ua") != user_agent:
         raise GuardError("ENV_REJECTED", "指纹与请求头不一致")
 
-    language = str(fingerprint.get("lang", ""))
+    language = fingerprint["lang"].lower().split("-")[0]
     accept_language = request.headers.get("accept-language", "").split(",")[0].strip()
-    if not language or (accept_language and not accept_language.lower().startswith(language.lower()[:2])):
+    if not language or language != accept_language.lower().split(";")[0].split("-")[0]:
         raise GuardError("ENV_REJECTED", "语言信息不一致")
 
-    timezone = str(fingerprint.get("tz", ""))
-    if not TZ_PATTERN.match(timezone):
+    if not TZ_PATTERN.fullmatch(fingerprint["tz"]):
         raise GuardError("ENV_REJECTED", "时区格式异常")
 
     width = fingerprint.get("sw")
     height = fingerprint.get("sh")
-    if not (isinstance(width, int) and 320 <= width <= 7680):
+    if not (type(width) is int and 320 <= width <= 7680):
         raise GuardError("ENV_REJECTED", "屏幕宽度异常")
-    if not (isinstance(height, int) and 240 <= height <= 4320):
+    if not (type(height) is int and 240 <= height <= 4320):
         raise GuardError("ENV_REJECTED", "屏幕高度异常")
 
     ratio = fingerprint.get("dpr")
-    if not (isinstance(ratio, (int, float)) and 0.5 <= float(ratio) <= 5):
+    if not (type(ratio) in (int, float) and 0.5 <= ratio <= 5):
         raise GuardError("ENV_REJECTED", "像素比异常")
 
     cores = fingerprint.get("hc")
-    if not (isinstance(cores, int) and 1 <= cores <= 256):
+    if not (type(cores) is int and 1 <= cores <= 256):
         raise GuardError("ENV_REJECTED", "CPU 信息异常")
 
     touches = fingerprint.get("mt", 0)
-    if not (isinstance(touches, int) and 0 <= touches <= 20):
+    if not (type(touches) is int and 0 <= touches <= 20):
         raise GuardError("ENV_REJECTED", "触摸信息异常")
 
-    renderer = str(fingerprint.get("gl", ""))
+    renderer = fingerprint["gl"]
     if not renderer or len(renderer) > 200:
         raise GuardError("ENV_REJECTED", "渲染器信息异常")
 
-    canvas_hash = str(fingerprint.get("ch", ""))
-    if not HEX_PATTERN.match(canvas_hash):
+    if not HEX_PATTERN.fullmatch(fingerprint["ch"]):
         raise GuardError("ENV_REJECTED", "画布指纹异常")
-
-    canonical = json.dumps(fingerprint, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    return hashlib.sha256(canonical).hexdigest()
